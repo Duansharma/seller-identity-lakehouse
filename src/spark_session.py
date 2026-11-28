@@ -1,0 +1,17 @@
+"""Creates one local Spark session for the pipeline."""
+
+from pyspark.sql import SparkSession
+
+
+def get_spark(app_name: str = "seller-identity-lakehouse") -> SparkSession:
+    spark = (
+        SparkSession.builder.appName(app_name)
+        .master("local[*]")
+        # Small data, so fewer shuffle partitions keeps runs fast.
+        .config("spark.sql.shuffle.partitions", "8")
+        .config("spark.sql.session.timeZone", "UTC")
+        .config("spark.ui.showConsoleProgress", "false")
+        .getOrCreate()
+    )
+    spark.sparkContext.setLogLevel("ERROR")
+    return spark

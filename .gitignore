@@ -1,0 +1,19 @@
+# Generated data (rebuild with: python run_pipeline.py)
+data/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Spark
+spark-warehouse/
+metastore_db/
+derby.log
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/
