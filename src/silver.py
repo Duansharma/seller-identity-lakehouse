@@ -4,7 +4,8 @@ Rules applied in this version:
   1. Trim stray spaces from every text column.
   2. Lowercase emails so the same address always matches.
   3. Reduce phone numbers to digits only (and drop a leading US 1).
-  4. Uppercase country codes.
+  4. Uppercase country codes, lowercase device IDs, and remove spaces
+     from bank accounts so shared accounts match exactly.
   5. Cast signup_ts to a real timestamp and add signup_date.
   6. Drop exact duplicate records.
 """
@@ -25,6 +26,8 @@ TEXT_COLUMNS = [
     "state",
     "country",
     "bank_account",
+    "device_id",
+    "ip_address",
     "signup_ts",
 ]
 
@@ -46,6 +49,8 @@ def clean_sellers(bronze: DataFrame) -> DataFrame:
         df.withColumn("email", F.lower("email"))
         .withColumn("phone", normalize_phone(F.col("phone")))
         .withColumn("country", F.upper("country"))
+        .withColumn("device_id", F.lower("device_id"))
+        .withColumn("bank_account", F.upper(F.regexp_replace("bank_account", r"\s", "")))
         .withColumn("signup_ts", F.to_timestamp("signup_ts", "yyyy-MM-dd HH:mm:ss"))
         .withColumn("signup_date", F.to_date("signup_ts"))
     )

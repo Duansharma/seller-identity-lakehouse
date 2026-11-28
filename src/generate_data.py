@@ -1,8 +1,23 @@
-"""Generates fake seller signup data and writes it as a raw CSV file.
+"""Generates fake seller signup data with planted fraud patterns.
 
-The data is messy on purpose, the way real upstream data usually is:
-extra spaces, mixed case emails, phone numbers in different formats,
+The seller feed is messy on purpose, the way real upstream data usually
+is: extra spaces, mixed case emails, phone numbers in different formats,
 and some rows sent twice. The silver layer cleans all of this up.
+
+On top of the normal sellers, three fraud patterns are planted:
+
+  shared_bank_account     several unrelated looking sellers who all get
+                          paid into the same bank account
+  near_duplicate_identity one person opening extra accounts with small
+                          name changes (typos, nicknames, initials) at
+                          the same street address
+  device_farm             a burst of signups from one device and one IP
+                          range within a few hours
+
+The truth about which sellers are fraud is written to a separate labels
+file, not the seller feed. A real fraud team never gets a column that
+says "this one is fraud", so the pipeline must find it from the data.
+The labels are only used later to measure how well it does.
 """
 
 import argparse
@@ -12,7 +27,7 @@ from datetime import datetime, timedelta
 
 from faker import Faker
 
-from src.config import LANDING_DIR
+from src.config import LABELS_DIR, LANDING_DIR
 
 COUNTRIES = ["US", "GB", "DE", "IN", "JP", "CA", "MX"]
 COUNTRY_WEIGHTS = [40, 12, 10, 15, 8, 8, 7]
@@ -28,76 +43,216 @@ COLUMNS = [
     "state",
     "country",
     "bank_account",
+    "device_id",
+    "ip_address",
     "signup_ts",
 ]
 
+LABEL_COLUMNS = ["seller_id", "is_fraud", "fraud_pattern", "fraud_group_id"]
+
+NICKNAMES = {
+    "William": "Bill", "Robert": "Bob", "Richard": "Rick", "James": "Jim",
+    "John": "Jon", "Michael": "Mike", "Joseph": "Joe", "Thomas": "Tom",
+    "Christopher": "Chris", "Daniel": "Dan", "Matthew": "Matt", "Anthony": "Tony",
+    "Elizabeth": "Liz", "Jennifer": "Jen", "Katherine": "Kate", "Margaret": "Peggy",
+    "Patricia": "Pat", "Susan": "Sue", "Rebecca": "Becky", "Jessica": "Jess",
+}
+
+
+# ---------------------------------------------------------------- helpers
 
 def messy_phone(digits: str, rng: random.Random) -> str:
     """Returns the same 10 digit number in one of several formats."""
     a, b, c = digits[:3], digits[3:6], digits[6:]
-    formats = [
-        f"({a}) {b}-{c}",
-        f"{a}-{b}-{c}",
-        f"{a}.{b}.{c}",
-        f"+1 {a} {b} {c}",
-        digits,
-    ]
+    formats = [f"({a}) {b}-{c}", f"{a}-{b}-{c}", f"{a}.{b}.{c}", f"+1 {a} {b} {c}", digits]
     return rng.choice(formats)
 
 
 def messy_text(value: str, rng: random.Random) -> str:
     """Sometimes adds stray spaces around a value."""
-    if rng.random() < 0.15:
-        return f"  {value} "
-    return value
+    return f"  {value} " if rng.random() < 0.15 else value
 
 
-def make_seller(seller_num: int, fake: Faker, rng: random.Random, start: datetime, days: int) -> dict:
+def random_phone(rng: random.Random) -> str:
+    return "".join(str(rng.randint(0, 9)) for _ in range(10))
+
+
+def random_device(rng: random.Random) -> str:
+    return f"dev_{rng.getrandbits(48):012x}"
+
+
+def random_ip(rng: random.Random) -> str:
+    return f"{rng.randint(11, 223)}.{rng.randint(0, 255)}.{rng.randint(0, 255)}.{rng.randint(1, 254)}"
+
+
+def name_variant(first: str, last: str, rng: random.Random) -> tuple[str, str]:
+    """Returns a slightly changed version of a name, like a fraudster would use."""
+    options = ["typo", "initial"]
+    if first in NICKNAMES:
+        options.append("nickname")
+    choice = rng.choice(options)
+
+    if choice == "nickname":
+        return NICKNAMES[first], last
+    if choice == "initial":
+        return f"{first} {rng.choice('ABCDEFGHJKLMNPRSTW')}.", last
+
+    # Typo: swap two neighbouring letters in the last name. Short names
+    # can't take a visible swap, so they get a middle initial instead.
+    if len(last) <= 3:
+        return f"{first} {rng.choice('ABCDEFGHJKLMNPRSTW')}.", last
+    i = rng.randint(1, len(last) - 2)
+    while last[i] == last[i + 1] and i < len(last) - 2:
+        i += 1
+    return first, last[:i] + last[i + 1] + last[i] + last[i + 2:]
+
+
+class SellerFactory:
+    """Builds seller rows. Every row gets a new, unique seller_id."""
+
+    def __init__(self, fake: Faker, rng: random.Random, start: datetime, days: int):
+        self.fake, self.rng, self.start, self.days = fake, rng, start, days
+        self.next_id = 1
+
+    def random_ts(self) -> datetime:
+        return self.start + timedelta(seconds=self.rng.randint(0, self.days * 24 * 3600))
+
+    def make(self, first=None, last=None, address=None, bank_account=None,
+             device_id=None, ip_address=None, signup_ts=None) -> dict:
+        fake, rng = self.fake, self.rng
+        first = first or fake.first_name()
+        last = last or fake.last_name()
+        address = address or (fake.street_address(), fake.city(), fake.state_abbr())
+
+        email = f"{first.split()[0]}.{last}{rng.randint(1, 999)}@{fake.free_email_domain()}"
+        if rng.random() < 0.3:
+            email = email.upper() if rng.random() < 0.5 else email.title()
+
+        row = {
+            "seller_id": f"S{self.next_id:07d}",
+            "business_name": messy_text(fake.company(), rng),
+            "full_name": messy_text(f"{first} {last}", rng),
+            "email": messy_text(email, rng),
+            "phone": messy_phone(random_phone(rng), rng),
+            "street": address[0],
+            "city": address[1],
+            "state": address[2],
+            "country": rng.choices(COUNTRIES, weights=COUNTRY_WEIGHTS)[0],
+            "bank_account": bank_account or fake.bban(),
+            "device_id": device_id or random_device(rng),
+            "ip_address": ip_address or random_ip(rng),
+            "signup_ts": (signup_ts or self.random_ts()).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        self.next_id += 1
+        return row
+
+
+# --------------------------------------------------------- fraud patterns
+
+def shared_bank_ring(factory: SellerFactory, group_id: str) -> list[dict]:
+    """3 to 8 sellers with different identities but one payout account."""
+    bank = factory.fake.bban()
+    return [factory.make(bank_account=bank) for _ in range(factory.rng.randint(3, 8))]
+
+
+def near_duplicate_identity(factory: SellerFactory, group_id: str) -> list[dict]:
+    """One real looking seller plus 1 to 3 copies with small name changes."""
+    fake, rng = factory.fake, factory.rng
     first, last = fake.first_name(), fake.last_name()
-    email = f"{first}.{last}{rng.randint(1, 999)}@{fake.free_email_domain()}"
-    if rng.random() < 0.3:
-        email = email.upper() if rng.random() < 0.5 else email.title()
+    address = (fake.street_address(), fake.city(), fake.state_abbr())
 
-    phone_digits = "".join(str(rng.randint(0, 9)) for _ in range(10))
-    signup_ts = start + timedelta(seconds=rng.randint(0, days * 24 * 3600))
-
-    return {
-        "seller_id": f"S{seller_num:07d}",
-        "business_name": messy_text(fake.company(), rng),
-        "full_name": messy_text(f"{first} {last}", rng),
-        "email": messy_text(email, rng),
-        "phone": messy_phone(phone_digits, rng),
-        "street": fake.street_address(),
-        "city": fake.city(),
-        "state": fake.state_abbr(),
-        "country": rng.choices(COUNTRIES, weights=COUNTRY_WEIGHTS)[0],
-        "bank_account": fake.bban(),
-        "signup_ts": signup_ts.strftime("%Y-%m-%d %H:%M:%S"),
-    }
+    rows = [factory.make(first=first, last=last, address=address)]
+    for _ in range(rng.randint(1, 3)):
+        f, l = name_variant(first, last, rng)
+        rows.append(factory.make(first=f, last=l, address=address))
+    return rows
 
 
-def generate(num_sellers: int, days: int, duplicate_rate: float, seed: int) -> str:
-    rng = random.Random(seed)
-    fake = Faker("en_US")
-    Faker.seed(seed)
+def device_farm(factory: SellerFactory, group_id: str) -> list[dict]:
+    """10 to 25 signups from one device and one /24 IP range in a few hours."""
+    rng = factory.rng
+    device = random_device(rng)
+    subnet = random_ip(rng).rsplit(".", 1)[0]
+    burst_start = factory.random_ts()
 
-    start = datetime(2026, 1, 1)
-    rows = [make_seller(i, fake, rng, start, days) for i in range(1, num_sellers + 1)]
+    rows = []
+    for _ in range(rng.randint(10, 25)):
+        ts = burst_start + timedelta(minutes=rng.randint(0, 6 * 60))
+        ip = f"{subnet}.{rng.randint(1, 254)}"
+        rows.append(factory.make(device_id=device, ip_address=ip, signup_ts=ts))
+    return rows
 
-    # Upstream systems sometimes send the same record twice.
-    duplicates = rng.sample(rows, int(num_sellers * duplicate_rate))
-    rows.extend(dict(r) for r in duplicates)
-    rng.shuffle(rows)
 
-    LANDING_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = LANDING_DIR / "seller_signups.csv"
-    with open(out_path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=COLUMNS)
+FRAUD_PATTERNS = {
+    "shared_bank_account": shared_bank_ring,
+    "near_duplicate_identity": near_duplicate_identity,
+    "device_farm": device_farm,
+}
+
+
+# ------------------------------------------------------------------- main
+
+def write_csv(path, columns, rows) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=columns)
         writer.writeheader()
         writer.writerows(rows)
 
-    print(f"[generate] wrote {len(rows):,} rows ({len(duplicates):,} duplicates) to {out_path}")
-    return str(out_path)
+
+def generate(num_sellers: int, days: int, duplicate_rate: float, fraud_rate: float, seed: int) -> str:
+    rng = random.Random(seed)
+    fake = Faker("en_US")
+    Faker.seed(seed)
+    factory = SellerFactory(fake, rng, datetime(2026, 1, 1), days)
+
+    target_fraud = int(num_sellers * fraud_rate)
+    rows, labels = [], []
+
+    # Fraud first. Each new group uses whichever pattern has the fewest
+    # sellers so far, so the three patterns end up about the same size.
+    planted = {name: 0 for name in FRAUD_PATTERNS}
+    group_num = 0
+    while sum(planted.values()) < target_fraud:
+        pattern = min(planted, key=planted.get)
+        group_id = f"G{group_num + 1:04d}"
+        for row in FRAUD_PATTERNS[pattern](factory, group_id):
+            rows.append(row)
+            labels.append({"seller_id": row["seller_id"], "is_fraud": 1,
+                           "fraud_pattern": pattern, "fraud_group_id": group_id})
+            planted[pattern] += 1
+        group_num += 1
+
+    # Then normal sellers to fill up the rest.
+    while len(rows) < num_sellers:
+        row = factory.make()
+        rows.append(row)
+        labels.append({"seller_id": row["seller_id"], "is_fraud": 0,
+                       "fraud_pattern": "", "fraud_group_id": ""})
+
+    # Fraud was built first, so give everyone fresh IDs in random order.
+    # Otherwise the lowest seller IDs would all be fraud, which is a leak.
+    pairs = list(zip(rows, labels))
+    rng.shuffle(pairs)
+    for i, (row, label) in enumerate(pairs, start=1):
+        row["seller_id"] = label["seller_id"] = f"S{i:07d}"
+    rows = [r for r, _ in pairs]
+    labels = sorted((l for _, l in pairs), key=lambda l: l["seller_id"])
+
+    # Upstream systems sometimes send the same record twice.
+    duplicates = rng.sample(rows, int(num_sellers * duplicate_rate))
+    feed = rows + [dict(r) for r in duplicates]
+    rng.shuffle(feed)
+
+    feed_path = LANDING_DIR / "seller_signups.csv"
+    labels_path = LABELS_DIR / "fraud_labels.csv"
+    write_csv(feed_path, COLUMNS, feed)
+    write_csv(labels_path, LABEL_COLUMNS, labels)
+
+    fraud_count = sum(planted.values())
+    print(f"[generate] wrote {len(feed):,} rows ({len(duplicates):,} duplicates) to {feed_path}")
+    print(f"[generate] planted {fraud_count:,} fraud sellers in {group_num:,} groups, labels in {labels_path}")
+    return str(feed_path)
 
 
 def main() -> None:
@@ -105,9 +260,10 @@ def main() -> None:
     parser.add_argument("--num-sellers", type=int, default=10_000)
     parser.add_argument("--days", type=int, default=30, help="Signups spread over this many days.")
     parser.add_argument("--duplicate-rate", type=float, default=0.03)
+    parser.add_argument("--fraud-rate", type=float, default=0.05)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
-    generate(args.num_sellers, args.days, args.duplicate_rate, args.seed)
+    generate(args.num_sellers, args.days, args.duplicate_rate, args.fraud_rate, args.seed)
 
 
 if __name__ == "__main__":
