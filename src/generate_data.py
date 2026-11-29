@@ -6,13 +6,17 @@ and some rows sent twice. The silver layer cleans all of this up.
 
 On top of the normal sellers, three fraud patterns are planted:
 
-  shared_bank_account     several unrelated looking sellers who all get
+  shared_bank_account     2 to 8 unrelated looking sellers who all get
                           paid into the same bank account
   near_duplicate_identity one person opening extra accounts with small
                           name changes (typos, nicknames, initials) at
                           the same street address
   device_farm             a burst of signups from one device and one IP
                           range within a few hours
+
+Honest sellers overlap too: families at one address, owners with
+several storefronts on one bank account, and students on busy campus
+networks. This keeps the detection problem realistic.
 
 The truth about which sellers are fraud is written to a separate labels
 file, not the seller feed. A real fraud team never gets a column that
@@ -150,9 +154,13 @@ class SellerFactory:
 # --------------------------------------------------------- fraud patterns
 
 def shared_bank_ring(factory: SellerFactory, group_id: str) -> list[dict]:
-    """3 to 8 sellers with different identities but one payout account."""
+    """2 to 8 sellers with different identities but one payout account.
+
+    Rings of 2 are deliberately small enough to slip under the shared bank
+    rule, the way careful fraudsters try to stay below detection limits.
+    """
     bank = factory.fake.bban()
-    return [factory.make(bank_account=bank) for _ in range(factory.rng.randint(3, 8))]
+    return [factory.make(bank_account=bank) for _ in range(factory.rng.randint(2, 8))]
 
 
 def near_duplicate_identity(factory: SellerFactory, group_id: str) -> list[dict]:
@@ -169,7 +177,11 @@ def near_duplicate_identity(factory: SellerFactory, group_id: str) -> list[dict]
 
 
 def device_farm(factory: SellerFactory, group_id: str) -> list[dict]:
-    """10 to 25 signups from one device and one /24 IP range in a few hours."""
+    """10 to 25 signups from one device and one /24 IP range in a few hours.
+
+    About 1 in 4 signups spoofs a fresh device ID, so only the IP range and
+    the timing link them back to the farm.
+    """
     rng = factory.rng
     device = random_device(rng)
     subnet = random_ip(rng).rsplit(".", 1)[0]
@@ -179,7 +191,8 @@ def device_farm(factory: SellerFactory, group_id: str) -> list[dict]:
     for _ in range(rng.randint(10, 25)):
         ts = burst_start + timedelta(minutes=rng.randint(0, 6 * 60))
         ip = f"{subnet}.{rng.randint(1, 254)}"
-        rows.append(factory.make(device_id=device, ip_address=ip, signup_ts=ts))
+        dev = random_device(rng) if rng.random() < 0.25 else device
+        rows.append(factory.make(device_id=dev, ip_address=ip, signup_ts=ts))
     return rows
 
 
@@ -188,6 +201,34 @@ FRAUD_PATTERNS = {
     "near_duplicate_identity": near_duplicate_identity,
     "device_farm": device_farm,
 }
+
+
+# ---------------------------------------------- honest overlap (not fraud)
+# Real sellers share things too. Without these, every shared attribute
+# would mean fraud and any detector would look perfect.
+
+def household(factory: SellerFactory) -> list[dict]:
+    """2 or 3 family members or roommates at one address, often one laptop."""
+    fake, rng = factory.fake, factory.rng
+    address = (fake.street_address(), fake.city(), fake.state_abbr())
+    last = fake.last_name()
+    device = random_device(rng) if rng.random() < 0.5 else None
+    return [factory.make(last=last, address=address, device_id=device)
+            for _ in range(rng.randint(2, 3))]
+
+
+def family_business(factory: SellerFactory) -> list[dict]:
+    """One owner running 2 to 4 storefronts paid into the same account."""
+    fake, rng = factory.fake, factory.rng
+    first, last, bank = fake.first_name(), fake.last_name(), fake.bban()
+    return [factory.make(first=first, last=last, bank_account=bank)
+            for _ in range(rng.randint(2, 4))]
+
+
+def campus_seller(factory: SellerFactory, subnets: list[str]) -> list[dict]:
+    """A student or office worker signing up from a busy shared network."""
+    ip = f"{factory.rng.choice(subnets)}.{factory.rng.randint(1, 254)}"
+    return [factory.make(ip_address=ip)]
 
 
 # ------------------------------------------------------------------- main
@@ -223,12 +264,24 @@ def generate(num_sellers: int, days: int, duplicate_rate: float, fraud_rate: flo
             planted[pattern] += 1
         group_num += 1
 
-    # Then normal sellers to fill up the rest.
+    # Then honest sellers to fill up the rest. Most are on their own, but
+    # some share an address, a bank account or a busy network.
+    campus_subnets = [random_ip(rng).rsplit(".", 1)[0] for _ in range(4)]
     while len(rows) < num_sellers:
-        row = factory.make()
-        rows.append(row)
-        labels.append({"seller_id": row["seller_id"], "is_fraud": 0,
-                       "fraud_pattern": "", "fraud_group_id": ""})
+        roll = rng.random()
+        if roll < 0.02:
+            group = household(factory)
+        elif roll < 0.025:
+            group = family_business(factory)
+        elif roll < 0.075:
+            group = campus_seller(factory, campus_subnets)
+        else:
+            group = [factory.make()]
+        for row in group:
+            rows.append(row)
+            labels.append({"seller_id": row["seller_id"], "is_fraud": 0,
+                           "fraud_pattern": "", "fraud_group_id": ""})
+    rows, labels = rows[:num_sellers], labels[:num_sellers]
 
     # Fraud was built first, so give everyone fresh IDs in random order.
     # Otherwise the lowest seller IDs would all be fraud, which is a leak.

@@ -1,4 +1,4 @@
-"""Runs the full pipeline: generate data, then bronze, silver and gold.
+"""Runs the full pipeline: generate data, bronze, silver, gold, then evaluate.
 
 Usage:
     python run_pipeline.py
@@ -9,6 +9,7 @@ import argparse
 import time
 
 from src.bronze import build_bronze
+from src.evaluate import evaluate
 from src.generate_data import generate
 from src.gold import build_gold
 from src.silver import build_silver
@@ -34,8 +35,16 @@ def main() -> None:
     build_silver(spark)
     gold = build_gold(spark)
 
-    print("\nSample of gold.daily_signups_by_country:")
-    gold.show(10, truncate=False)
+    print("\nSample of gold.seller_risk_features (highest risk first):")
+    (
+        gold["seller_risk_features"]
+        .select("seller_id", "sellers_sharing_bank", "sellers_sharing_device",
+                "sellers_at_address", "device_signups_24h", "risk_score", "risk_tier", "risk_reasons")
+        .orderBy("risk_score", ascending=False)
+        .show(5, truncate=False)
+    )
+
+    evaluate(spark)
     print(f"Pipeline finished in {time.time() - start:.1f}s")
     spark.stop()
 
