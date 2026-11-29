@@ -27,6 +27,8 @@ SILVER_QUARANTINE = SILVER_DIR / "sellers_quarantine"
 SILVER_ENTITIES = SILVER_DIR / "seller_entities"
 GOLD_DAILY_SIGNUPS = GOLD_DIR / "daily_signups_by_country"
 GOLD_RISK_FEATURES = GOLD_DIR / "seller_risk_features"
+GOLD_FRAUD_RINGS = GOLD_DIR / "fraud_rings"
+GOLD_RING_MEMBERS = GOLD_DIR / "fraud_ring_members"
 
 # Risk scoring rules. Each signal adds points when its feature reaches
 # the threshold. Kept here so they are easy to tune in one place.
@@ -43,11 +45,11 @@ BASELINE_RISK_RULES = {
     "subnet_burst":     ("subnet_signups_24h",      5, 15),
 }
 
-# Current rules (Step 5). Shared attributes are counted in distinct
-# people (entities) or distinct addresses instead of raw accounts, so a
-# family or a multi store owner no longer looks like a ring. One person
-# with several accounts is only flagged when the name keeps changing.
-RISK_RULES = {
+# Step 5 rules. Shared attributes are counted in distinct people
+# (entities) or distinct addresses instead of raw accounts, so a family
+# or a multi store owner no longer looks like a ring. One person with
+# several accounts is only flagged when the name keeps changing.
+STEP5_RISK_RULES = {
     "duplicate_identity": ("name_variants_per_entity",  2, 35),
     "shared_bank":        ("entities_sharing_bank",     3, 35),
     "shared_device":      ("addresses_sharing_device",  3, 30),
@@ -56,6 +58,26 @@ RISK_RULES = {
     "device_burst":       ("device_signups_24h",        5, 20),
     "subnet_burst":       ("subnet_signups_24h",        5, 15),
 }
+# Current rules (Step 6). Adds the fraud ring signal. A shared device on
+# its own drops to a weak signal: without timing it can't tell a device
+# farm from neighbours on a library computer, and the ring signal now
+# carries the timing.
+RISK_RULES = {
+    "duplicate_identity": ("name_variants_per_entity",  2, 35),
+    "shared_bank":        ("entities_sharing_bank",     3, 35),
+    "fraud_ring":         ("ring_people",               3, 40),
+    "shared_device":      ("addresses_sharing_device",  3, 10),
+    "crowded_address":    ("people_at_address",         4, 10),
+    "shared_phone":       ("sellers_sharing_phone",     2, 20),
+    "device_burst":       ("device_signups_24h",        5, 20),
+    "subnet_burst":       ("subnet_signups_24h",        5, 15),
+}
+
+# Fraud ring detection.
+RING_WINDOW_HOURS = 6          # device and IP links need signups this close
+RING_BURST_MIN_SIGNUPS = 5     # IP range signups in one window to count as a burst
+RING_SUSPICIOUS_PEOPLE = 3     # a ring this big (in people) is suspicious
+
 HIGH_RISK_SCORE = 60
 MEDIUM_RISK_SCORE = 30
 

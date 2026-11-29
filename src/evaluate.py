@@ -3,8 +3,10 @@
 This is the only place the labels are read. It answers:
   1. Of the sellers we flagged, how many were really fraud? (precision)
   2. Of the real fraud, how much did we flag? (recall)
-  3. How does the current score compare with the Step 3 baseline?
+  3. How does the current score compare with the Step 3 baseline and
+     the Step 5 score? All three are computed on the same data.
   4. Did entity resolution link the near duplicate accounts correctly?
+  5. Do the fraud rings line up with the planted fraud groups?
 
 A seller counts as flagged when its risk tier is medium or high.
 """
@@ -12,7 +14,7 @@ A seller counts as flagged when its risk tier is medium or high.
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from src.config import GOLD_RISK_FEATURES, LABELS_DIR, SILVER_ENTITIES
+from src.config import GOLD_FRAUD_RINGS, GOLD_RING_MEMBERS, GOLD_RISK_FEATURES, LABELS_DIR, SILVER_ENTITIES
 
 FLAGGED_TIERS = ["medium", "high"]
 
@@ -76,6 +78,45 @@ def evaluate_entities(spark: SparkSession, labels: DataFrame) -> dict:
             "other_links": mixed}
 
 
+def evaluate_rings(spark: SparkSession, labels: DataFrame) -> dict:
+    """Compares suspicious rings with the planted ring style fraud groups."""
+    rings = spark.read.parquet(str(GOLD_FRAUD_RINGS))
+    members = spark.read.parquet(str(GOLD_RING_MEMBERS)).join(labels, "seller_id")
+    susp_members = members.join(rings.filter("is_suspicious_ring").select("ring_id"), "ring_id")
+
+    kinds = susp_members.groupBy("ring_id").agg(
+        F.max("is_fraud").alias("any_fraud"), F.min("is_fraud").alias("all_fraud"),
+        F.countDistinct("fraud_group_id").alias("groups"))
+    pure = kinds.filter("all_fraud = 1 AND groups = 1").count()
+    merged = kinds.filter("all_fraud = 1 AND groups > 1").count()
+    honest = kinds.filter("any_fraud = 0").count()
+    mixed = kinds.filter("any_fraud = 1 AND all_fraud = 0").count()
+
+    # For each planted group, is every member inside one suspicious ring?
+    # Only sellers that reached silver; quarantined ones can't be in a ring.
+    in_silver = spark.read.parquet(str(SILVER_ENTITIES)).select("seller_id")
+    groups = labels.filter(F.col("fraud_pattern").isin("device_farm", "shared_bank_account")).join(
+        in_silver, "seller_id")
+    caught = (
+        groups.join(susp_members.select("seller_id", "ring_id"), "seller_id", "left")
+        .groupBy("fraud_pattern", "fraud_group_id")
+        .agg(F.count("*").alias("members"), F.count("ring_id").alias("in_ring"),
+             F.countDistinct("ring_id").alias("rings"))
+    )
+    print("\n[evaluate] Fraud rings:")
+    print(f"    suspicious rings: {kinds.count()} ({pure} one planted group each, {merged} merging "
+          f"planted groups, {honest} all honest, {mixed} mixing honest and fraud)")
+    for r in caught.groupBy("fraud_pattern").agg(
+            F.count("*").alias("groups"),
+            F.sum(F.when((F.col("in_ring") == F.col("members")) & (F.col("rings") == 1), 1)
+                  .otherwise(0)).alias("whole"),
+            F.sum(F.when(F.col("in_ring") == 0, 1).otherwise(0)).alias("missed")).orderBy("fraud_pattern").collect():
+        print(f"    {r['fraud_pattern']}: {r['whole']}/{r['groups']} groups found whole in one ring, "
+              f"{r['missed']} not in any suspicious ring")
+    return {"suspicious_rings": kinds.count(), "pure": pure, "merged": merged,
+            "honest": honest, "mixed": mixed}
+
+
 def evaluate(spark: SparkSession) -> dict:
     labels_path = LABELS_DIR / "fraud_labels.csv"
     if not labels_path.exists():
@@ -97,7 +138,7 @@ def evaluate(spark: SparkSession) -> dict:
         .show(truncate=False)
     )
 
-    print("[evaluate] Recall by fraud pattern, baseline vs current:")
+    print("[evaluate] Recall by fraud pattern, baseline vs Step 5 vs current:")
     (
         df.filter(F.col("is_fraud") == 1)
         .groupBy("fraud_pattern")
@@ -105,6 +146,8 @@ def evaluate(spark: SparkSession) -> dict:
             F.count("*").alias("fraud_sellers"),
             F.round(F.avg(F.col("baseline_risk_tier").isin(FLAGGED_TIERS).cast("int")), 3)
             .alias("baseline_recall"),
+            F.round(F.avg(F.col("step5_risk_tier").isin(FLAGGED_TIERS).cast("int")), 3)
+            .alias("step5_recall"),
             F.round(F.avg(F.col("flagged").cast("int")), 3).alias("current_recall"),
         )
         .orderBy("fraud_pattern")
@@ -121,6 +164,7 @@ def evaluate(spark: SparkSession) -> dict:
     )
 
     ent_stats = evaluate_entities(spark, labels)
+    ring_stats = evaluate_rings(spark, labels)
 
     quarantined_fraud = (
         labels.filter(F.col("is_fraud") == 1)
@@ -131,11 +175,13 @@ def evaluate(spark: SparkSession) -> dict:
           "so they are not counted in recall")
 
     baseline = precision_recall(df, "baseline_risk_tier")
+    step5 = precision_recall(df, "step5_risk_tier")
     current = precision_recall(df, "risk_tier")
-    print("[evaluate] Baseline vs current score:")
+    print("[evaluate] Score comparison (same data):")
     print(f"    {'':<10}{'flagged':>9}{'precision':>11}{'recall':>9}")
-    for name, m in (("baseline", baseline), ("current", current)):
+    for name, m in (("baseline", baseline), ("step5", step5), ("current", current)):
         print(f"    {name:<10}{m['flagged']:>9,}{m['precision']:>11.1%}{m['recall']:>9.1%}")
     print(f"[evaluate] flagged {current['flagged']:,} sellers: "
           f"precision {current['precision']:.1%}, recall {current['recall']:.1%}")
-    return {"baseline": baseline, "current": current, "entities": ent_stats}
+    return {"baseline": baseline, "step5": step5, "current": current,
+            "entities": ent_stats, "rings": ring_stats}

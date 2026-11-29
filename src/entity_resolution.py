@@ -10,8 +10,8 @@ for 10,000 sellers. Instead the comparison runs in three stages:
      mapped to formal names (Bill becomes William). A pair matches when
      the first names agree and the last names are equal or differ by a
      small typo (one edit, or two swapped letters).
-  3. Clustering. Matched pairs are joined into connected groups. Each
-     group gets one entity_id, the smallest seller_id in it.
+  3. Clustering. Matched pairs are joined into connected groups (see
+     graph.py). Each group gets one entity_id, the smallest seller_id in it.
 
 The result is silver.seller_entities: one row per seller with its
 entity_id, how many accounts the entity has, and the evidence for each
@@ -28,10 +28,10 @@ from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
 from src.config import SILVER_ENTITIES, SILVER_SELLERS
+from src.graph import connected_components
 from src.names import CANONICAL_FIRST_NAME
 
 BLOCKING_KEYS = ["address_key", "bank_account"]
-MAX_CLUSTER_ITERATIONS = 20
 
 
 def parse_names(sellers: DataFrame) -> DataFrame:
@@ -102,37 +102,11 @@ def score_pairs(pairs: DataFrame) -> DataFrame:
 
 
 def cluster(people: DataFrame, matches: DataFrame) -> DataFrame:
-    """Connected components by min label propagation.
-
-    Every seller starts with its own ID as a label. On each pass a seller
-    takes the smallest label among itself and its matched neighbours.
-    When no label changes, each connected group shares one label.
-    """
+    """Joins matched pairs into connected groups, one entity per group."""
+    nodes = people.select(F.col("seller_id").alias("node"))
     edges = matches.select(F.col("a_seller_id").alias("src"), F.col("b_seller_id").alias("dst"))
-    edges = edges.unionByName(edges.select(F.col("dst").alias("src"), F.col("src").alias("dst"))).cache()
-
-    labels = people.select("seller_id", F.col("seller_id").alias("entity_id")).cache()
-    for i in range(MAX_CLUSTER_ITERATIONS):
-        neighbour_min = (
-            edges.join(labels.withColumnRenamed("seller_id", "dst"), "dst")
-            .groupBy("src")
-            .agg(F.min("entity_id").alias("neighbour_label"))
-            .withColumnRenamed("src", "seller_id")
-        )
-        updated = (
-            labels.join(neighbour_min, "seller_id", "left")
-            .select("seller_id", F.least("entity_id", F.coalesce("neighbour_label", "entity_id")).alias("entity_id"))
-            .cache()
-        )
-        changed = updated.join(labels.withColumnRenamed("entity_id", "old"), "seller_id").filter(
-            F.col("entity_id") != F.col("old")
-        ).count()
-        labels.unpersist()
-        labels = updated
-        if changed == 0:
-            print(f"[entities] clustering converged after {i + 1} passes")
-            break
-    return labels
+    return connected_components(nodes, edges, name="entities").select(
+        F.col("node").alias("seller_id"), F.col("component").alias("entity_id"))
 
 
 def build_entities(spark: SparkSession) -> DataFrame:

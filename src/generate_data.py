@@ -16,8 +16,8 @@ On top of the normal sellers, three fraud patterns are planted:
 
 Honest sellers overlap too: families at one address, owners with
 several storefronts on one bank account, students on busy campus
-networks, neighbours sharing a library computer, and people who sign up
-twice after a typo. This keeps the detection problem realistic.
+networks, neighbours sharing a library computer, people who sign up
+twice after a typo, and groups signing up together at onboarding events. This keeps the detection problem realistic.
 
 About 1.5% of records are also broken on purpose (missing IDs or
 emails, bad email formats, unreadable timestamps, short phone numbers,
@@ -239,6 +239,23 @@ def honest_resignup(factory: SellerFactory) -> list[dict]:
             factory.make(first=first, last=last, address=address)]
 
 
+def seller_workshop(factory: SellerFactory) -> list[dict]:
+    """8 to 15 people signing up together at an in person onboarding event.
+
+    Different people, addresses and laptops, but one venue Wi-Fi and a
+    two hour window. On timing and IP alone this looks like a device farm
+    that spoofs device IDs, which makes it the hardest honest case here.
+    """
+    rng = factory.rng
+    subnet = random_ip(rng).rsplit(".", 1)[0]
+    start = factory.random_ts()
+    return [
+        factory.make(ip_address=f"{subnet}.{rng.randint(1, 254)}",
+                     signup_ts=start + timedelta(minutes=rng.randint(0, 120)))
+        for _ in range(rng.randint(8, 15))
+    ]
+
+
 def campus_seller(factory: SellerFactory, subnets: list[str]) -> list[dict]:
     """A student or office worker signing up from a busy shared network."""
     ip = f"{factory.rng.choice(subnets)}.{factory.rng.randint(1, 254)}"
@@ -306,6 +323,14 @@ def generate(num_sellers: int, days: int, duplicate_rate: float, fraud_rate: flo
     # Then honest sellers to fill up the rest. Most are on their own, but
     # some share an address, a bank account or a busy network.
     campus_subnets = [random_ip(rng).rsplit(".", 1)[0] for _ in range(4)]
+
+    # A couple of in person onboarding events per 10,000 sellers.
+    for _ in range(max(1, num_sellers // 5000)):
+        for row in seller_workshop(factory):
+            rows.append(row)
+            labels.append({"seller_id": row["seller_id"], "is_fraud": 0,
+                           "fraud_pattern": "", "fraud_group_id": ""})
+
     while len(rows) < num_sellers:
         roll = rng.random()
         if roll < 0.02:

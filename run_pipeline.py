@@ -1,5 +1,5 @@
 """Runs the full pipeline: generate, bronze, silver, quality checks,
-entity resolution, gold, evaluate.
+entity resolution, fraud rings, gold, evaluate.
 
 Usage:
     python run_pipeline.py
@@ -14,6 +14,7 @@ import time
 from src.bronze import build_bronze
 from src.entity_resolution import build_entities
 from src.evaluate import evaluate
+from src.fraud_rings import build_rings
 from src.generate_data import generate
 from src.quality import build_quality_report
 from src.gold import build_gold
@@ -49,6 +50,7 @@ def main() -> None:
         sys.exit(1)
 
     build_entities(spark)
+    build_rings(spark)
     gold = build_gold(spark)
 
     print("\nSample of gold.seller_risk_features (highest risk first):")

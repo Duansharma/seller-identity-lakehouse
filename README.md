@@ -13,7 +13,9 @@ flowchart LR
     B --> Q[Silver quarantine<br/>rows that failed checks<br/>+ failed_checks reason]
     C --> R{{Quality report<br/>table level checks<br/>JSON per run}}
     R --> ER[Silver seller_entities<br/>entity resolution:<br/>accounts linked to real people]
+    ER --> FR[Gold fraud_rings<br/>different people linked by<br/>bank, phone, device, IP bursts]
     ER --> D[Gold<br/>daily signups by country<br/>seller risk features + score]
+    FR --> D
     A -.-> L[(Fraud labels<br/>kept separate)]
     D --> E[Evaluate<br/>precision and recall]
     L -.-> E
@@ -27,7 +29,8 @@ flowchart LR
 | **Silver** | One clean, valid row per seller | Trims text, lowercases emails and device IDs, reduces phones to 10 digits, removes spaces from bank accounts, casts timestamps, removes duplicates, then runs row level quality checks |
 | **Silver quarantine** | Rows that failed at least one quality check | Same columns as silver plus `failed_checks` (every check the row failed), the raw timestamp and `_quarantined_at`. Bad data never reaches gold but is never silently dropped |
 | **Silver seller_entities** | One row per seller with the `entity_id` of the real person behind it | Built by entity resolution: blocking on address and bank account, name matching, then clustering. Includes `accounts_per_entity` and the evidence for each link |
-| **Gold** | Business ready tables | `daily_signups_by_country`: new sellers per day per country. `seller_risk_features`: one row per seller with fraud signals, entity aware counts, a risk score and a risk tier, plus the Step 3 baseline score for comparison |
+| **Gold fraud_rings** | One row per ring of 2+ people, plus `fraud_ring_members` (seller to ring) | Built by fraud ring detection: people linked by shared bank account, phone, or device and IP range signups close in time |
+| **Gold** | Business ready tables | `daily_signups_by_country`: new sellers per day per country. `seller_risk_features`: one row per seller with fraud signals, entity aware counts, ring membership, a risk score and a risk tier, plus the Step 3 and Step 5 scores for comparison |
 
 ## Planted Fraud Patterns
 
@@ -60,6 +63,7 @@ Example of a near duplicate identity group from silver:
 | Campus network | Students signing up from a few busy IP ranges | IP range bursts |
 | Public computer | 3 to 6 neighbours using one library or internet cafe computer over weeks | Shared device |
 | Honest re-signup | Someone who made a typo, gave up on that account and signed up again | Duplicate identity |
+| Onboarding event | 8 to 15 people signing up together on one venue Wi-Fi within 2 hours, each with their own laptop and address | IP range bursts, fraud rings |
 
 **Why the labels are kept separate.** A real fraud team never receives a column saying which sellers are fraud. Keeping the truth in its own file forces the pipeline to find fraud from the data itself, and lets us score it honestly later. Seller IDs are also assigned in random order after the fraud is planted, so the ID itself gives nothing away.
 
@@ -72,23 +76,25 @@ Quality is checked at two levels in silver.
 | Check | Fails when | Caught in default run |
 |---|---|---|
 | `missing_seller_id` | `seller_id` is empty | 20 |
-| `missing_email` | `email` is empty | 25 |
-| `invalid_email` | Email does not match `name@domain.tld` | 26 |
-| `invalid_signup_ts` | Timestamp can't be parsed (`yesterday`, `2026-13-45 99:00:00`, `01/15/2026`) | 30 |
-| `invalid_phone` | Phone is not 10 digits after cleaning | 26 |
-| `unknown_country` | Country is not a supported code (`XX`, `United States`) | 23 |
+| `missing_email` | `email` is empty | 27 |
+| `invalid_email` | Email does not match `name@domain.tld` | 25 |
+| `invalid_signup_ts` | Timestamp can't be parsed (`yesterday`, `2026-13-45 99:00:00`, `01/15/2026`) | 24 |
+| `invalid_phone` | Phone is not 10 digits after cleaning | 30 |
+| `unknown_country` | Country is not a supported code (`XX`, `United States`) | 24 |
 
 The generator breaks exactly 150 records (1.5%), and all 150 land in quarantine.
 
 ```
-+---------+-------------------------------+-------------+-------------+-------------------+---------------+
-|seller_id|email                          |phone        |country      |signup_ts_raw      |failed_checks  |
-+---------+-------------------------------+-------------+-------------+-------------------+---------------+
-|S0001653 |jessica.andrews887 at yahoo.com|3966383566   |US           |2026-01-20 19:46:32|invalid_email  |
-|S0003410 |curtis.rodriguez830@gmail.com  |0135865477764|US           |2026-01-12 13:53:53|invalid_phone  |
-|S0001888 |jessica.morales945@@gmail.com  |2265599933   |JP           |2026-01-18 06:19:28|invalid_email  |
-|S0001904 |katie.rich788@hotmail.com      |1406755828   |UNITED STATES|2026-01-24 00:11:28|unknown_country|
-+---------+-------------------------------+-------------+-------------+-------------------+---------------+
++---------+----------------------------+-------------+-------+-------------------+-----------------+
+|seller_id|email                       |phone        |country|signup_ts_raw      |failed_checks    |
++---------+----------------------------+-------------+-------+-------------------+-----------------+
+|S0000256 |kristi.jones516@@hotmail.com|2638279414   |IN     |2026-01-11 05:50:28|invalid_email    |
+|S0001001 |tracy.gibson43@yahoo.com    |5685916649379|US     |2026-01-04 05:58:44|invalid_phone    |
+|S0000295 |johnny.henry727@hotmail.com |4652809242   |GB     |2026-13-45 99:00:00|invalid_signup_ts|
+|S0000128 |NULL                        |1213018974   |US     |2026-01-17 03:08:39|missing_email    |
+|NULL     |kristin.simmons287@gmail.com|4951935001   |CA     |2026-01-26 18:11:22|missing_seller_id|
+|S0000962 |tammy.santos190@hotmail.com |5813979519   |??     |2026-01-18 18:27:03|unknown_country  |
++---------+----------------------------+-------------+-------+-------------------+-----------------+
 ```
 
 **Table level checks** look at the whole run. Thresholds live in `src/config.py`.
@@ -107,7 +113,7 @@ The generator breaks exactly 150 records (1.5%), and all 150 land in quarantine.
   "status": "PASSED",
   "row_counts": {"bronze_rows": 10300, "after_dedup_rows": 10000,
                  "silver_rows": 9850, "quarantined_rows": 150, "duplicates_removed": 300},
-  "row_check_failures": {"invalid_signup_ts": 30, "invalid_phone": 26, "invalid_email": 26, ...},
+  "row_check_failures": {"invalid_phone": 30, "missing_email": 27, "invalid_email": 25, ...},
   "table_checks": [{"check": "quarantine_rate", "value": 0.015, "threshold": 0.05, "passed": true}, ...]
 }
 ```
@@ -120,36 +126,73 @@ A shared address or bank account alone can't tell one person faking accounts fro
 
 **1. Blocking.** Comparing every seller with every other seller would mean 48.5 million pairs. Instead, only sellers that already share a strong key are compared: the same street address, or the same bank account. That leaves **1,129 candidate pairs**, about 43,000 times fewer.
 
-**2. Pair matching.** Names are lowercased, middle initials are set aside, and nicknames are mapped to formal names (Chris becomes Christopher). A pair matches when the first names agree and the last names are equal or differ by a small typo: one edit (Spark `levenshtein`), or two swapped letters (Carter vs Catrer). **371 of the 1,129 pairs match.**
+**2. Pair matching.** Names are lowercased, middle initials are set aside, and nicknames are mapped to formal names (Chris becomes Christopher). A pair matches when the first names agree and the last names are equal or differ by a small typo: one edit (Spark `levenshtein`), or two swapped letters (Carter vs Catrer). **374 of the 1,129 pairs match.**
 
-**3. Clustering.** Matched pairs are joined into connected groups with min label propagation: each seller repeatedly takes the smallest seller ID among itself and its matches until nothing changes (3 passes here). The smallest ID becomes the `entity_id`.
+**3. Clustering.** Matched pairs are joined into connected groups with min label propagation (`src/graph.py`): each seller repeatedly takes the smallest seller ID among itself and its matches until nothing changes (3 passes here). The smallest ID becomes the `entity_id`.
 
-Result: 9,850 accounts resolve to **9,616 entities**, and 133 entities have more than one account. Each link records its evidence (`nickname`, `last_name_typo`, `middle_initial` or `exact_name`) and which blocking key found it.
+Result: 9,850 accounts resolve to **9,614 entities**, and 133 entities have more than one account. Each link records its evidence (`nickname`, `last_name_typo`, `middle_initial` or `exact_name`) and which blocking key found it.
 
 ```
 One person, three accounts (linked):
 +---------+---------+---------------+--------------------------+-----------------------------+
 |seller_id|entity_id|full_name      |street                    |match_evidence               |
 +---------+---------+---------------+--------------------------+-----------------------------+
-|S0002738 |S0002738 |David M. Carter|63399 Susan Port Suite 102|last_name_typo,middle_initial|
-|S0004708 |S0002738 |David Catrer   |63399 Susan Port Suite 102|last_name_typo,middle_initial|
-|S0005823 |S0002738 |David Carter   |63399 Susan Port Suite 102|last_name_typo,middle_initial|
+|S0002634 |S0002634 |David M. Carter|63399 Susan Port Suite 102|last_name_typo,middle_initial|
+|S0004636 |S0002634 |David Catrer   |63399 Susan Port Suite 102|last_name_typo,middle_initial|
+|S0005738 |S0002634 |David Carter   |63399 Susan Port Suite 102|last_name_typo,middle_initial|
 +---------+---------+---------------+--------------------------+-----------------------------+
 
 Nickname (linked):
-|S0001913 |S0001913 |Chris Tucker      |227 Joseph Well|nickname|
-|S0009034 |S0001913 |Christopher Tucker|227 Joseph Well|nickname|
+|S0001757 |S0001757 |Chris Tucker      |227 Joseph Well|nickname|
+|S0008969 |S0001757 |Christopher Tucker|227 Joseph Well|nickname|
 
 Two people, one household (not linked):
-+---------+---------+--------------+-----------------+------------------+---------+
-|seller_id|entity_id|full_name     |street           |baseline_risk_tier|risk_tier|
-+---------+---------+--------------+-----------------+------------------+---------+
-|S0008470 |S0008470 |Michael Mooney|865 Frye Motorway|medium            |low      |
-|S0004436 |S0004436 |Natasha Mooney|865 Frye Motorway|medium            |low      |
-+---------+---------+--------------+-----------------+------------------+---------+
++---------+---------+--------------+---------------------------+------------------+---------+
+|seller_id|entity_id|full_name     |street                     |baseline_risk_tier|risk_tier|
++---------+---------+--------------+---------------------------+------------------+---------+
+|S0002377 |S0002377 |William Foster|00383 Kelly Ferry Suite 829|medium            |low      |
+|S0004917 |S0004917 |Lisa Foster   |00383 Kelly Ferry Suite 829|medium            |low      |
++---------+---------+--------------+---------------------------+------------------+---------+
 ```
 
 **Linking accuracy against the labels:** all **51 of 51** planted near duplicate groups were fully linked into one entity each. The other 82 multi account entities are honest people with several accounts (multi store owners and re-signups), which is correct, since they really are one person. No entity mixes two different people.
+
+## Fraud Ring Detection
+
+Entity resolution answers "is this the same person?". Fraud ring detection (`src/fraud_rings.py`) answers the next question: **"are these different people working together?"**
+
+**The graph.** Each node is a person (an entity from Step 5), so one person's several accounts never count as a ring on their own. Two people are linked when they share:
+
+| Link | Rule | Links in default run |
+|---|---|---|
+| `bank` | The same payout bank account | 399 |
+| `phone` | The same phone number | 0 |
+| `device` | The same device, with signups within **6 hours** of each other | 604 |
+| `ip_burst` | The same /24 IP range, both inside a burst of **5+ signups**, within 6 hours of each other | 1,211 |
+
+**Timing is the key idea.** Device and IP links only count when the signups are close together. Neighbours on a library computer share a device too, but over weeks. A device farm signs up dozens of accounts in a few hours. A campus network has steady traffic, not bursts. Without the time window, all of these would look the same.
+
+**Rings.** Connected people form a ring, found with the same connected components code as entity resolution (`src/graph.py`). The run finds **54 rings** of 2+ people, and **46 suspicious rings** of 3+ people. Each ring gets a readable reason:
+
+- `people_paid_into_shared_account`: fewer bank accounts than people in the ring (30 rings)
+- `coordinated_signup_burst`: everyone signed up within about 12 hours (16 rings)
+
+Example from `gold.fraud_rings`: a device farm with 22 different people at 22 addresses, signing up in under 6 hours on only 9 devices. Step 5 missed the accounts that spoofed a new device. The IP burst links pull them into the same ring.
+
+```
++--------+---------+-----------+--------------+------------+----------------------+---------------+-----+------------------------+
+|ring_id |ring_size|ring_people|ring_addresses|ring_devices|ring_signup_span_hours|link_types     |links|ring_reason             |
++--------+---------+-----------+--------------+------------+----------------------+---------------+-----+------------------------+
+|R0000015|22       |22         |22            |9           |5.9                   |device,ip_burst|231  |coordinated_signup_burst|
++--------+---------+-----------+--------------+------------+----------------------+---------------+-----+------------------------+
+```
+
+**Ring accuracy against the labels:**
+
+- All **12 of 12** device farms were found whole, each in exactly one ring.
+- **30 of 34** shared bank rings were found whole. The 4 missed are all rings of only 2 people, below the 3 person limit.
+- **42 of the 46** suspicious rings are exactly one planted fraud group. No ring merges two fraud groups, and no ring mixes honest people with fraudsters.
+- The other **4 suspicious rings are honest**: the two onboarding events and two short bursts on a campus network. On timing and IP alone they look like device farms that spoof device IDs. Telling them apart would need data this project does not have yet, such as whether the event was registered in advance.
 
 ## Seller Risk Features (Gold)
 
@@ -167,20 +210,25 @@ Two people, one household (not linked):
 | `people_at_address` | Distinct people at the same address | Crowded drop addresses |
 | `addresses_sharing_device` | Distinct addresses using the same device | Device farms |
 | `likely_same_person_at_address` | More accounts than people at the address | Quick reviewer flag |
+| `ring_id`, `ring_size`, `ring_people` | The fraud ring this seller belongs to, and its size in accounts and people (1 person when not in a ring) | Coordinated groups |
+| `ring_signup_span_hours`, `ring_reason` | How long the ring took to sign up, and what kind of ring it looks like | Bursts vs slow organic overlap |
 | `device_signups_24h` | Signups from the same device within 24 hours either side (range window on signup time) | Signup bursts |
 | `subnet_signups_24h` | Signups from the same /24 IP range within 24 hours either side | Bursts that rotate devices |
 
-**Risk score.** Each signal adds points when its feature reaches a threshold, capped at 100. The rules live in `src/config.py` so they are easy to tune. The Step 3 baseline rules are still computed into `baseline_risk_score` so every run compares old and new.
+**Risk score.** Each signal adds points when its feature reaches a threshold, capped at 100. The rules live in `src/config.py` so they are easy to tune. The Step 3 and Step 5 rules are still computed (`baseline_risk_score`, `step5_risk_score`) so every run compares all three on the same data.
 
-| Signal | Baseline (Step 3) fires when | Current (Step 5) fires when | Points |
+| Signal | Baseline (Step 3) | Step 5 | Current (Step 6) |
 |---|---|---|---|
-| `duplicate_identity` | (not used) | One person's accounts use 2+ name spellings | 35 |
-| `shared_bank` | 3+ **accounts** share the bank account | 3+ **people** share the bank account | 35 |
-| `shared_device` | 3+ **accounts** share the device | The device is used at 3+ **addresses** | 30 |
-| `shared_address` / `crowded_address` | 2+ accounts share the address (30 points) | 4+ people at the address (10 points) | 30 / 10 |
-| `shared_phone` | 2+ sellers share the phone | same | 20 |
-| `device_burst` | 5+ device signups in 24 hours | same | 20 |
-| `subnet_burst` | 5+ IP range signups in 24 hours | same | 15 |
+| `duplicate_identity` | not used | One person's accounts use 2+ name spellings: 35 | same: 35 |
+| `shared_bank` | 3+ **accounts** share the bank account: 35 | 3+ **people**: 35 | same: 35 |
+| `fraud_ring` | not used | not used | In a ring of 3+ people: **40** |
+| `shared_device` | 3+ **accounts** share the device: 30 | Device used at 3+ **addresses**: 30 | same rule, **10** |
+| `shared_address` / `crowded_address` | 2+ accounts at the address: 30 | 4+ people at the address: 10 | same: 10 |
+| `shared_phone` | 2+ sellers share the phone: 20 | same: 20 | same: 20 |
+| `device_burst` | 5+ device signups in 24 hours: 20 | same: 20 | same: 20 |
+| `subnet_burst` | 5+ IP range signups in 24 hours: 15 | same: 15 | same: 15 |
+
+`shared_device` drops to 10 points in Step 6. On its own it can't tell a device farm from neighbours on a library computer, because it ignores timing. The `fraud_ring` signal now carries the timing, so a shared device only adds a small amount on top.
 
 Why `duplicate_identity` uses name spellings instead of account count: a multi store owner opens every account under the exact same name, while someone hiding extra accounts keeps changing it slightly. Both are one entity with several accounts, but only one is trying not to be noticed.
 
@@ -188,35 +236,36 @@ Tiers: **high** is 60 or more, **medium** is 30 to 59, **low** is under 30. A se
 
 ## Evaluation
 
-`src/evaluate.py` joins the risk table to the hidden labels after the pipeline runs. It is the only code that reads the labels. Both scores are computed on the same data in the same run, so the comparison is fair.
+`src/evaluate.py` joins the risk table to the hidden labels after the pipeline runs. It is the only code that reads the labels. All three scores are computed on the same data in the same run, so the comparison is fair.
 
-| Score | Sellers flagged | Precision | Recall |
-|---|---|---|---|
-| Baseline (Step 3 rules) | 1,159 | 38.3% | 89.0% |
-| **Current (with entity resolution)** | **603** | **73.6%** | **89.0%** |
+| Score | Sellers flagged | False alarms | Precision | Recall |
+|---|---|---|---|---|
+| Baseline (Step 3 rules) | 1,154 | 709 | 38.6% | 89.0% |
+| Step 5 (entity resolution) | 598 | 155 | 74.1% | 88.6% |
+| **Current (Step 6, fraud rings)** | **568** | **78** | **86.3%** | **98.0%** |
 
-Entity resolution cut false alarms from 715 to 159 and almost doubled precision **without losing any recall**.
+Fraud rings raised recall from 88.6% to 98.0% and cut false alarms in half again.
+
+| Fraud pattern | Baseline | Step 5 | Current | Why |
+|---|---|---|---|---|
+| Device farm | 72.0% | 72.0% | **100%** | IP burst links catch the accounts that spoofed a new device |
+| Near duplicate identity | 100% | 98.8% | 98.8% | One 2 account group's typo produced the same spelling, so it looks like a multi store owner |
+| Shared bank account | 95.3% | 95.3% | 95.3% | Rings of only 2 people fall under the 3 person limit |
 
 | Risk tier (current) | Sellers | Actual fraud | Fraud share |
 |---|---|---|---|
-| High | 118 | 118 | 100% |
-| Medium | 485 | 326 | 67.2% |
-| Low | 9,247 | 55 | 0.6% |
+| High | 283 | 283 | 100% |
+| Medium | 285 | 207 | 72.6% |
+| Low | 9,282 | 10 | 0.1% |
 
-| Fraud pattern | Recall | Why |
-|---|---|---|
-| Near duplicate identity | 100% | Every group was linked into one entity with name variations |
-| Shared bank account | 95.3% | Rings of only 2 people fall under the 3 person rule |
-| Device farm | 72.2% | Signups that spoof a new device are linked only by IP range and timing |
-
-**Remaining false alarms (159):**
+**Remaining false alarms (78):**
 
 | Reason | Honest sellers | What they are |
 |---|---|---|
-| `shared_device` | 103 | Neighbours on one library or internet cafe computer. Their signups are spread over weeks, while a farm signs up in hours, so combining device sharing with timing should separate them |
-| `duplicate_identity` | 56 | Honest re-signups after a typo. Entity resolution links them correctly as one person, but from the data alone this looks the same as hiding a second account. A real team would check whether the first account was ever used |
+| `duplicate_identity` | 54 | Honest re-signups after a typo. Correctly linked as one person, but this looks the same as hiding a second account. A real team would check whether the first account was ever used |
+| `fraud_ring,subnet_burst` | 24 | Onboarding events and short campus bursts. Many different people on one network within hours, which is exactly how a device farm that spoofs devices looks |
 
-Gold has 9,850 sellers because 150 broken records are quarantined. 7 of those were fraud, so they are left out of recall. Device farms that slip through and the timing based fixes above are the target of fraud ring detection in Step 6.
+The 103 library computer false alarms from Step 5 are gone, because their signups are weeks apart and never form a ring. Gold has 9,850 sellers because 150 broken records are quarantined. 6 of those were fraud, so they are left out of recall.
 
 ## Project Structure
 
@@ -232,9 +281,11 @@ seller-identity-lakehouse/
     ├── silver.py          # cleaning, deduplication and row level checks
     ├── quality.py         # table level checks and JSON quality report
     ├── names.py           # nickname map shared by generator and matching
+    ├── graph.py           # connected components in Spark
     ├── entity_resolution.py  # blocking, name matching and clustering
+    ├── fraud_rings.py     # people linked by shared attributes and timing
     ├── gold.py            # daily signups, risk features and score
-    └── evaluate.py        # baseline vs current precision and recall
+    └── evaluate.py        # precision and recall for all three scores
 ```
 
 ## How to Run
@@ -261,7 +312,7 @@ python run_pipeline.py --strict               # stop before gold if a quality ch
 python run_pipeline.py --skip-generate        # reuse existing raw data
 ```
 
-Output tables are written as Parquet under `data/bronze`, `data/silver` (including `seller_entities`) and `data/gold`. Quality reports go to `data/quality_reports`. Fraud labels are written to `data/labels/fraud_labels.csv`.
+Output tables are written as Parquet under `data/bronze`, `data/silver` (including `seller_entities`) and `data/gold` (including `fraud_rings` and `fraud_ring_members`). Quality reports go to `data/quality_reports`. Fraud labels are written to `data/labels/fraud_labels.csv`.
 
 ## Sample Output
 
@@ -275,11 +326,11 @@ With the default 10,000 sellers, the generator writes 10,300 rows (300 duplicate
 
 [quality] run status: PASSED
 [quality] row check failures:
-    invalid_signup_ts         30
-    invalid_phone             26
-    invalid_email             26
-    missing_email             25
-    unknown_country           23
+    invalid_phone             30
+    missing_email             27
+    invalid_email             25
+    invalid_signup_ts         24
+    unknown_country           24
     missing_seller_id         20
 [quality] table checks:
     PASS  silver_to_bronze_ratio     value=0.9563   threshold=0.9
@@ -287,19 +338,27 @@ With the default 10,000 sellers, the generator writes 10,300 rows (300 duplicate
     PASS  unique_seller_id           value=0        threshold=0
     ...
 
-[entities] clustering converged after 3 passes
-[entities] compared 1,129 candidate pairs (instead of 48,506,325 without blocking), 371 matched
-[entities] 9,616 entities, 133 with more than one account
+[entities] connected components converged after 3 passes
+[entities] compared 1,129 candidate pairs (instead of 48,506,325 without blocking), 374 matched
+[entities] 9,614 entities, 133 with more than one account
+[rings] connected components converged after 3 passes
+[rings] links between different people: bank=399, device=604, ip_burst=1,211
+[rings] 54 rings with 2+ people, 46 suspicious (3+ people), covering 370 sellers
 [gold] wrote 210 rows to data/gold/daily_signups_by_country
 [gold] wrote 9,850 rows to data/gold/seller_risk_features
 
 [evaluate] Entity resolution:
     near duplicate groups fully linked into one entity: 51/51
     multi account entities: 133 (51 near duplicate fraud, 82 honest same owner, 0 other)
-[evaluate] Baseline vs current score:
+[evaluate] Fraud rings:
+    suspicious rings: 46 (42 one planted group each, 0 merging planted groups, 4 all honest, 0 mixing honest and fraud)
+    device_farm: 12/12 groups found whole in one ring, 0 not in any suspicious ring
+    shared_bank_account: 30/34 groups found whole in one ring, 4 not in any suspicious ring
+[evaluate] Score comparison (same data):
                 flagged  precision   recall
-    baseline      1,159      38.3%    89.0%
-    current         603      73.6%    89.0%
+    baseline      1,154      38.6%    89.0%
+    step5           598      74.1%    88.6%
+    current         568      86.3%    98.0%
 ```
 
 ## Design Choices
@@ -312,6 +371,9 @@ With the default 10,000 sellers, the generator writes 10,300 rows (300 duplicate
 - **Blocking before matching.** Entity resolution only compares sellers that share an address or bank account. That turns 48.5 million comparisons into about 1,100, which is what makes entity resolution practical at Amazon scale.
 - **Rules that explain themselves.** Name matching uses edit distance, swapped letters and a nickname map instead of a black box score, and every link stores its evidence, so a reviewer can see why two accounts were joined.
 - **Count people, not accounts.** Shared attribute rules now count distinct entities or addresses. A family sharing a laptop is one address, not a device farm.
+- **Rings of people, not accounts.** The ring graph uses entities from Step 5 as nodes, so one person with several accounts is never mistaken for a group working together.
+- **Time windows on device and IP links.** Sharing alone is weak evidence. Sharing within a few hours is strong. This one condition removed every library computer false alarm.
+- **Checkpoint iterative graph jobs.** Label propagation runs a join per pass, and Spark's query plan grows with each one. `localCheckpoint()` cuts the plan every pass so the job doesn't run out of driver memory.
 - **Range windows for velocity.** Counting signups within 24 hours of each seller uses a Spark window over signup time, so bursts are caught even when they cross midnight.
 - **Each layer reads from the layer below on disk.** Any stage can be rerun on its own without rerunning the whole pipeline.
 
@@ -322,7 +384,7 @@ With the default 10,000 sellers, the generator writes 10,300 rows (300 duplicate
 - [x] **Step 3:** Seller risk features in gold (shared attribute counts, signup speed, risk score)
 - [x] **Step 4:** Data quality checks with a quarantine table and run report
 - [x] **Step 5:** Entity resolution to link records from the same real person
-- [ ] **Step 6:** Fraud ring detection through shared attributes
+- [x] **Step 6:** Fraud ring detection through shared attributes
 - [ ] **Step 7:** Unit tests and an Airflow DAG
 - [ ] **Step 8:** Run on AWS (S3 and Athena)
 
