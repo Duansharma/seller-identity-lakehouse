@@ -18,6 +18,10 @@ Honest sellers overlap too: families at one address, owners with
 several storefronts on one bank account, and students on busy campus
 networks. This keeps the detection problem realistic.
 
+About 1.5% of records are also broken on purpose (missing IDs or
+emails, bad email formats, unreadable timestamps, short phone numbers,
+unknown countries) so the silver quality checks have something to catch.
+
 The truth about which sellers are fraud is written to a separate labels
 file, not the seller feed. A real fraud team never gets a column that
 says "this one is fraud", so the pipeline must find it from the data.
@@ -31,9 +35,9 @@ from datetime import datetime, timedelta
 
 from faker import Faker
 
-from src.config import LABELS_DIR, LANDING_DIR
+from src.config import LABELS_DIR, LANDING_DIR, VALID_COUNTRIES
 
-COUNTRIES = ["US", "GB", "DE", "IN", "JP", "CA", "MX"]
+COUNTRIES = VALID_COUNTRIES
 COUNTRY_WEIGHTS = [40, 12, 10, 15, 8, 8, 7]
 
 COLUMNS = [
@@ -231,6 +235,30 @@ def campus_seller(factory: SellerFactory, subnets: list[str]) -> list[dict]:
     return [factory.make(ip_address=ip)]
 
 
+# ------------------------------------------------------- broken records
+# Upstream bugs that the silver quality checks should catch.
+
+def corrupt(row: dict, rng: random.Random) -> str:
+    """Breaks one field of a row in place and returns what was broken."""
+    kind = rng.choice([
+        "missing_seller_id", "missing_email", "invalid_email",
+        "invalid_signup_ts", "invalid_phone", "unknown_country",
+    ])
+    if kind == "missing_seller_id":
+        row["seller_id"] = ""
+    elif kind == "missing_email":
+        row["email"] = ""
+    elif kind == "invalid_email":
+        row["email"] = row["email"].replace("@", rng.choice(["", " at ", "@@"]))
+    elif kind == "invalid_signup_ts":
+        row["signup_ts"] = rng.choice(["2026-13-45 99:00:00", "yesterday", "01/15/2026", "N/A"])
+    elif kind == "invalid_phone":
+        row["phone"] = "".join(str(rng.randint(0, 9)) for _ in range(rng.choice([6, 7, 13])))
+    elif kind == "unknown_country":
+        row["country"] = rng.choice(["XX", "ZZ", "United States", "??"])
+    return kind
+
+
 # ------------------------------------------------------------------- main
 
 def write_csv(path, columns, rows) -> None:
@@ -241,7 +269,8 @@ def write_csv(path, columns, rows) -> None:
         writer.writerows(rows)
 
 
-def generate(num_sellers: int, days: int, duplicate_rate: float, fraud_rate: float, seed: int) -> str:
+def generate(num_sellers: int, days: int, duplicate_rate: float, fraud_rate: float,
+             seed: int, bad_row_rate: float = 0.015) -> str:
     rng = random.Random(seed)
     fake = Faker("en_US")
     Faker.seed(seed)
@@ -292,6 +321,12 @@ def generate(num_sellers: int, days: int, duplicate_rate: float, fraud_rate: flo
     rows = [r for r, _ in pairs]
     labels = sorted((l for _, l in pairs), key=lambda l: l["seller_id"])
 
+    # Upstream bugs break a small share of records. They still go into
+    # the feed, and silver has to catch them.
+    broken = rng.sample(rows, int(num_sellers * bad_row_rate))
+    for row in broken:
+        corrupt(row, rng)
+
     # Upstream systems sometimes send the same record twice.
     duplicates = rng.sample(rows, int(num_sellers * duplicate_rate))
     feed = rows + [dict(r) for r in duplicates]
@@ -303,7 +338,8 @@ def generate(num_sellers: int, days: int, duplicate_rate: float, fraud_rate: flo
     write_csv(labels_path, LABEL_COLUMNS, labels)
 
     fraud_count = sum(planted.values())
-    print(f"[generate] wrote {len(feed):,} rows ({len(duplicates):,} duplicates) to {feed_path}")
+    print(f"[generate] wrote {len(feed):,} rows ({len(duplicates):,} duplicates, "
+          f"{len(broken):,} broken records) to {feed_path}")
     print(f"[generate] planted {fraud_count:,} fraud sellers in {group_num:,} groups, labels in {labels_path}")
     return str(feed_path)
 
@@ -314,9 +350,11 @@ def main() -> None:
     parser.add_argument("--days", type=int, default=30, help="Signups spread over this many days.")
     parser.add_argument("--duplicate-rate", type=float, default=0.03)
     parser.add_argument("--fraud-rate", type=float, default=0.05)
+    parser.add_argument("--bad-row-rate", type=float, default=0.015)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
-    generate(args.num_sellers, args.days, args.duplicate_rate, args.fraud_rate, args.seed)
+    generate(args.num_sellers, args.days, args.duplicate_rate, args.fraud_rate,
+             args.seed, args.bad_row_rate)
 
 
 if __name__ == "__main__":

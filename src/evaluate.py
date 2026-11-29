@@ -76,5 +76,12 @@ def evaluate(spark: SparkSession) -> dict:
         .show(truncate=False)
     )
 
+    quarantined_fraud = (
+        load_labels(spark).filter(F.col("is_fraud") == 1)
+        .join(risk.select("seller_id"), "seller_id", "left_anti")
+        .count()
+    )
+    print(f"[evaluate] {quarantined_fraud:,} fraud sellers never reached gold (quarantined), "
+          "so they are not counted in recall")
     print(f"[evaluate] flagged {tp + fp:,} sellers: precision {precision:.1%}, recall {recall:.1%}")
     return {"tp": tp, "fp": fp, "fn": fn, "precision": precision, "recall": recall}
