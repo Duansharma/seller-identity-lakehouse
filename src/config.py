@@ -24,12 +24,16 @@ GOLD_DIR = DATA_DIR / "gold"
 BRONZE_SELLERS = BRONZE_DIR / "seller_signups"
 SILVER_SELLERS = SILVER_DIR / "sellers"
 SILVER_QUARANTINE = SILVER_DIR / "sellers_quarantine"
+SILVER_ENTITIES = SILVER_DIR / "seller_entities"
 GOLD_DAILY_SIGNUPS = GOLD_DIR / "daily_signups_by_country"
 GOLD_RISK_FEATURES = GOLD_DIR / "seller_risk_features"
 
 # Risk scoring rules. Each signal adds points when its feature reaches
 # the threshold. Kept here so they are easy to tune in one place.
-RISK_RULES = {
+#
+# Baseline rules from Step 3. Still computed so every run can compare
+# the old score with the current one.
+BASELINE_RISK_RULES = {
     # signal name:      (feature column,          threshold, points)
     "shared_bank":      ("sellers_sharing_bank",    3, 35),
     "shared_device":    ("sellers_sharing_device",  3, 30),
@@ -37,6 +41,20 @@ RISK_RULES = {
     "shared_phone":     ("sellers_sharing_phone",   2, 20),
     "device_burst":     ("device_signups_24h",      5, 20),
     "subnet_burst":     ("subnet_signups_24h",      5, 15),
+}
+
+# Current rules (Step 5). Shared attributes are counted in distinct
+# people (entities) or distinct addresses instead of raw accounts, so a
+# family or a multi store owner no longer looks like a ring. One person
+# with several accounts is only flagged when the name keeps changing.
+RISK_RULES = {
+    "duplicate_identity": ("name_variants_per_entity",  2, 35),
+    "shared_bank":        ("entities_sharing_bank",     3, 35),
+    "shared_device":      ("addresses_sharing_device",  3, 30),
+    "crowded_address":    ("people_at_address",         4, 10),
+    "shared_phone":       ("sellers_sharing_phone",     2, 20),
+    "device_burst":       ("device_signups_24h",        5, 20),
+    "subnet_burst":       ("subnet_signups_24h",        5, 15),
 }
 HIGH_RISK_SCORE = 60
 MEDIUM_RISK_SCORE = 30

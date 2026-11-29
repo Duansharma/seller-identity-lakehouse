@@ -1,4 +1,5 @@
-"""Runs the full pipeline: generate, bronze, silver, quality checks, gold, evaluate.
+"""Runs the full pipeline: generate, bronze, silver, quality checks,
+entity resolution, gold, evaluate.
 
 Usage:
     python run_pipeline.py
@@ -11,6 +12,7 @@ import sys
 import time
 
 from src.bronze import build_bronze
+from src.entity_resolution import build_entities
 from src.evaluate import evaluate
 from src.generate_data import generate
 from src.quality import build_quality_report
@@ -46,13 +48,14 @@ def main() -> None:
         spark.stop()
         sys.exit(1)
 
+    build_entities(spark)
     gold = build_gold(spark)
 
     print("\nSample of gold.seller_risk_features (highest risk first):")
     (
         gold["seller_risk_features"]
-        .select("seller_id", "sellers_sharing_bank", "sellers_sharing_device",
-                "sellers_at_address", "device_signups_24h", "risk_score", "risk_tier", "risk_reasons")
+        .select("seller_id", "accounts_per_entity", "entities_sharing_bank",
+                "addresses_sharing_device", "people_at_address", "risk_score", "risk_tier", "risk_reasons")
         .orderBy("risk_score", ascending=False)
         .show(5, truncate=False)
     )

@@ -15,8 +15,9 @@ On top of the normal sellers, three fraud patterns are planted:
                           range within a few hours
 
 Honest sellers overlap too: families at one address, owners with
-several storefronts on one bank account, and students on busy campus
-networks. This keeps the detection problem realistic.
+several storefronts on one bank account, students on busy campus
+networks, neighbours sharing a library computer, and people who sign up
+twice after a typo. This keeps the detection problem realistic.
 
 About 1.5% of records are also broken on purpose (missing IDs or
 emails, bad email formats, unreadable timestamps, short phone numbers,
@@ -36,6 +37,7 @@ from datetime import datetime, timedelta
 from faker import Faker
 
 from src.config import LABELS_DIR, LANDING_DIR, VALID_COUNTRIES
+from src.names import NICKNAMES
 
 COUNTRIES = VALID_COUNTRIES
 COUNTRY_WEIGHTS = [40, 12, 10, 15, 8, 8, 7]
@@ -56,16 +58,8 @@ COLUMNS = [
     "signup_ts",
 ]
 
+
 LABEL_COLUMNS = ["seller_id", "is_fraud", "fraud_pattern", "fraud_group_id"]
-
-NICKNAMES = {
-    "William": "Bill", "Robert": "Bob", "Richard": "Rick", "James": "Jim",
-    "John": "Jon", "Michael": "Mike", "Joseph": "Joe", "Thomas": "Tom",
-    "Christopher": "Chris", "Daniel": "Dan", "Matthew": "Matt", "Anthony": "Tony",
-    "Elizabeth": "Liz", "Jennifer": "Jen", "Katherine": "Kate", "Margaret": "Peggy",
-    "Patricia": "Pat", "Susan": "Sue", "Rebecca": "Becky", "Jessica": "Jess",
-}
-
 
 # ---------------------------------------------------------------- helpers
 
@@ -229,6 +223,22 @@ def family_business(factory: SellerFactory) -> list[dict]:
             for _ in range(rng.randint(2, 4))]
 
 
+def public_computer(factory: SellerFactory) -> list[dict]:
+    """3 to 6 neighbours using one library or internet cafe computer over weeks."""
+    device = random_device(factory.rng)
+    return [factory.make(device_id=device) for _ in range(factory.rng.randint(3, 6))]
+
+
+def honest_resignup(factory: SellerFactory) -> list[dict]:
+    """Someone who made a typo, gave up on that account and signed up again."""
+    fake, rng = factory.fake, factory.rng
+    first, last = fake.first_name(), fake.last_name()
+    address = (fake.street_address(), fake.city(), fake.state_abbr())
+    typo_first, typo_last = name_variant(first, last, rng)
+    return [factory.make(first=typo_first, last=typo_last, address=address),
+            factory.make(first=first, last=last, address=address)]
+
+
 def campus_seller(factory: SellerFactory, subnets: list[str]) -> list[dict]:
     """A student or office worker signing up from a busy shared network."""
     ip = f"{factory.rng.choice(subnets)}.{factory.rng.randint(1, 254)}"
@@ -304,6 +314,10 @@ def generate(num_sellers: int, days: int, duplicate_rate: float, fraud_rate: flo
             group = family_business(factory)
         elif roll < 0.075:
             group = campus_seller(factory, campus_subnets)
+        elif roll < 0.078:
+            group = public_computer(factory)
+        elif roll < 0.081:
+            group = honest_resignup(factory)
         else:
             group = [factory.make()]
         for row in group:
