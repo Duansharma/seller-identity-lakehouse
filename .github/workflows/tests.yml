@@ -2,7 +2,7 @@ name: tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, "ci/**"]
   pull_request:
 
 jobs:
@@ -29,3 +29,41 @@ jobs:
 
       - name: Run the pipeline end to end on a small sample
         run: python run_pipeline.py --num-sellers 2000 --strict
+
+  s3-integration:
+    # Full pipeline with every table on S3, through Spark's real S3A
+    # connector, against a local moto server. No AWS account involved.
+    runs-on: ubuntu-latest
+    env:
+      AWS_ACCESS_KEY_ID: testing
+      AWS_SECRET_ACCESS_KEY: testing
+      AWS_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://127.0.0.1:5000
+      LAKEHOUSE_S3_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Start local S3 stand-in (moto)
+        run: |
+          moto_server -H 127.0.0.1 -p 5000 > moto.log 2>&1 &
+          for i in $(seq 1 30); do curl -s http://127.0.0.1:5000 > /dev/null && break; sleep 1; done
+
+      - name: Run the pipeline on S3
+        run: pytest tests/test_s3_integration.py -v -s
+
+      - name: Show moto log on failure
+        if: failure()
+        run: tail -100 moto.log

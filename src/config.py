@@ -3,34 +3,39 @@
 import os
 from pathlib import Path
 
+from src.storage import join
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-# Override with LAKEHOUSE_DATA_DIR, for example on an Airflow worker.
-DATA_DIR = Path(os.environ.get("LAKEHOUSE_DATA_DIR", PROJECT_ROOT / "data"))
+
+# Root folder for all data. A local path by default, or an S3 URI such as
+# s3://my-bucket/lakehouse. Set it with LAKEHOUSE_DATA_DIR, for example on
+# an Airflow worker or to run against S3.
+DATA_DIR = os.environ.get("LAKEHOUSE_DATA_DIR") or str(PROJECT_ROOT / "data")
 
 # Where the generator drops files, like an upstream system would.
-LANDING_DIR = DATA_DIR / "landing"
+LANDING_DIR = join(DATA_DIR, "landing")
 
 # Ground truth fraud labels, kept apart from the seller feed. Only used
 # to measure detection quality, never as an input to the pipeline.
-LABELS_DIR = DATA_DIR / "labels"
+LABELS_DIR = join(DATA_DIR, "labels")
 
 # One JSON quality report per pipeline run.
-QUALITY_DIR = DATA_DIR / "quality_reports"
+QUALITY_DIR = join(DATA_DIR, "quality_reports")
 
 # Medallion layers.
-BRONZE_DIR = DATA_DIR / "bronze"
-SILVER_DIR = DATA_DIR / "silver"
-GOLD_DIR = DATA_DIR / "gold"
+BRONZE_DIR = join(DATA_DIR, "bronze")
+SILVER_DIR = join(DATA_DIR, "silver")
+GOLD_DIR = join(DATA_DIR, "gold")
 
-# Table locations.
-BRONZE_SELLERS = BRONZE_DIR / "seller_signups"
-SILVER_SELLERS = SILVER_DIR / "sellers"
-SILVER_QUARANTINE = SILVER_DIR / "sellers_quarantine"
-SILVER_ENTITIES = SILVER_DIR / "seller_entities"
-GOLD_DAILY_SIGNUPS = GOLD_DIR / "daily_signups_by_country"
-GOLD_RISK_FEATURES = GOLD_DIR / "seller_risk_features"
-GOLD_FRAUD_RINGS = GOLD_DIR / "fraud_rings"
-GOLD_RING_MEMBERS = GOLD_DIR / "fraud_ring_members"
+# Table locations. Each one is a folder of Parquet files.
+BRONZE_SELLERS = join(BRONZE_DIR, "seller_signups")
+SILVER_SELLERS = join(SILVER_DIR, "sellers")
+SILVER_QUARANTINE = join(SILVER_DIR, "sellers_quarantine")
+SILVER_ENTITIES = join(SILVER_DIR, "seller_entities")
+GOLD_DAILY_SIGNUPS = join(GOLD_DIR, "daily_signups_by_country")
+GOLD_RISK_FEATURES = join(GOLD_DIR, "seller_risk_features")
+GOLD_FRAUD_RINGS = join(GOLD_DIR, "fraud_rings")
+GOLD_RING_MEMBERS = join(GOLD_DIR, "fraud_ring_members")
 
 # Risk scoring rules. Each signal adds points when its feature reaches
 # the threshold. Kept here so they are easy to tune in one place.

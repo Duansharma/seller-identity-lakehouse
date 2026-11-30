@@ -2,7 +2,9 @@
 
 Row level checks live in silver.py and decide which rows are
 quarantined. This module adds table level checks that look at a run as
-a whole, then writes a JSON report and prints a summary:
+a whole, then writes a JSON report and prints a summary. Each run is kept under
+quality_reports/runs/ (one line per run, queryable with Athena) and the
+newest is also written to quality_reports/latest.json.
 
   silver_to_bronze_ratio   silver did not lose too many rows
   quarantine_rate          not too many rows failed row level checks
@@ -26,6 +28,7 @@ from src.config import (
     NULL_CHECK_COLUMNS,
     QUALITY_DIR,
 )
+from src.storage import join, write_text
 
 
 def check(name: str, value: float, threshold: float, passed: bool) -> dict:
@@ -81,10 +84,11 @@ def build_quality_report(silver: DataFrame, quarantine: DataFrame, stats: dict) 
         "table_checks": results,
     }
 
-    QUALITY_DIR.mkdir(parents=True, exist_ok=True)
-    run_path = QUALITY_DIR / f"run_{run_at.strftime('%Y%m%dT%H%M%SZ')}.json"
-    for path in (run_path, QUALITY_DIR / "latest.json"):
-        path.write_text(json.dumps(report, indent=2))
+    # Run history: one JSON object per line, the format Athena can query.
+    run_path = join(QUALITY_DIR, "runs", f"run_{run_at.strftime('%Y%m%dT%H%M%SZ')}.json")
+    write_text(run_path, json.dumps(report))
+    # Latest run, pretty printed for people and read by the quality gate.
+    write_text(join(QUALITY_DIR, "latest.json"), json.dumps(report, indent=2))
 
     print_summary(report)
     print(f"[quality] report written to {run_path}")

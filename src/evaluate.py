@@ -15,6 +15,7 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 from src.config import GOLD_FRAUD_RINGS, GOLD_RING_MEMBERS, GOLD_RISK_FEATURES, LABELS_DIR, SILVER_ENTITIES
+from src.storage import exists, join
 
 FLAGGED_TIERS = ["medium", "high"]
 
@@ -22,7 +23,7 @@ FLAGGED_TIERS = ["medium", "high"]
 def load_labels(spark: SparkSession) -> DataFrame:
     return (
         spark.read.option("header", True)
-        .csv(str(LABELS_DIR / "fraud_labels.csv"))
+        .csv(join(LABELS_DIR, "fraud_labels.csv"))
         .withColumn("is_fraud", F.col("is_fraud").cast("int"))
     )
 
@@ -118,8 +119,7 @@ def evaluate_rings(spark: SparkSession, labels: DataFrame) -> dict:
 
 
 def evaluate(spark: SparkSession) -> dict:
-    labels_path = LABELS_DIR / "fraud_labels.csv"
-    if not labels_path.exists():
+    if not exists(join(LABELS_DIR, "fraud_labels.csv")):
         print("[evaluate] no labels file found, skipping")
         return {}
 
