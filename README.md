@@ -2,9 +2,9 @@
 
 [![tests](https://github.com/Duansharma/seller-identity-lakehouse/actions/workflows/tests.yml/badge.svg)](https://github.com/Duansharma/seller-identity-lakehouse/actions/workflows/tests.yml)
 
-A PySpark data pipeline for marketplace seller onboarding data, built with the **medallion architecture** (bronze, silver, gold). The long term goal is to turn raw seller signups into clean, trusted datasets that a fraud detection team can use to spot fake or duplicate seller accounts.
+A PySpark data pipeline for marketplace seller onboarding data, built with the **medallion architecture** (bronze, silver, gold). It turns raw seller signups into clean, trusted datasets that a fraud detection team can use to spot fake or duplicate seller accounts and coordinated fraud rings.
 
-This project is being built in stages. Each step adds one feature on top of a working pipeline.
+The project was built in 8 stages, each adding one feature on top of a working pipeline (see the [roadmap](#roadmap)). It runs on a laptop, and it is ready to run on AWS with S3, the Glue Data Catalog and Athena (see [Running on AWS](#running-on-aws)).
 
 ## Architecture
 
@@ -108,7 +108,7 @@ The generator breaks exactly 150 records (1.5%), and all 150 land in quarantine.
 | `unique_seller_id` | No `seller_id` appears twice in silver | 0 repeats, PASS |
 | `null_rate_<column>` | Name, phone, bank account, device and IP at most 1% empty | 0.0 for all, PASS |
 
-**Quality report.** Every run writes `data/quality_reports/run_<timestamp>.json` and `latest.json` with row counts, failures per check and each table check result:
+**Quality report.** Every run writes `data/quality_reports/latest.json` (pretty printed, read by the quality gate) and keeps its history in `data/quality_reports/runs/run_<timestamp>.json`, one JSON object per line so Athena can query it. Each report has row counts, failures per check and each table check result:
 
 ```json
 {
@@ -271,7 +271,7 @@ The 103 library computer false alarms from Step 5 are gone, because their signup
 
 ## Testing
 
-`tests/` has **77 tests** that run in about 45 seconds on a laptop with a small local Spark session. Each test builds a few rows by hand, so it checks one rule at a time instead of depending on the generated data.
+`tests/` has **126 tests**. 120 run on a laptop in about 80 seconds with a small local Spark session. The other 6 need Airflow or a running S3 stand-in, and run in CI. Each test builds a few rows by hand, so it checks one rule at a time instead of depending on the generated data.
 
 | File | What it covers |
 |---|---|
@@ -281,10 +281,17 @@ The 103 library computer false alarms from Step 5 are gone, because their signup
 | `test_entity_resolution.py` | Typos, swapped letters, middle initials and nicknames match. Households, same first name only and short look alike last names do not. Blocking, clustering and connected components |
 | `test_gold_and_rings.py` | Household vs same person counts, multi store owners, 24 hour velocity windows, score capping and tiers, device farms link while library computers don't, IP bursts link spoofed devices, slow campus traffic does not |
 | `test_dag.py` | The DAG loads with no import errors and runs the 8 stages in order. Skipped when Airflow is not installed |
+| `test_storage.py` | Local and S3 path helpers, the generator and quality gate on S3 (moto's in-process fake S3), and Spark's S3 settings: credentials never appear in config |
+| `test_athena.py` | Spark to Athena type mapping. Every generated table definition matches its Parquet exactly, and every example query runs on real pipeline output |
+| `test_aws_scripts.py` | Setup and teardown scripts in dry-run mode, and both IAM policies: valid JSON, no wildcards, no account IDs, and the pipeline can't delete the bucket or catalog |
+| `test_s3_integration.py` | The whole pipeline with every table on S3, through Spark's real S3A connector, against a moto server. Runs in CI |
 
 **A bug the tests found.** `test_name_variant_always_changes_the_name` failed for "Ann Hill". The typo generator sometimes swapped two identical letters (`ll`), so the "typo" name was spelled exactly like the original. It now always swaps two different letters.
 
-**Continuous integration.** `.github/workflows/tests.yml` runs on every push and pull request. It installs Java and Python, runs the tests, then runs the full pipeline on 2,000 sellers with `--strict`, so a failed quality check fails the build.
+**Continuous integration.** `.github/workflows/tests.yml` runs two jobs on every push and pull request:
+
+- `test`: installs Java and Python, runs the tests, then runs the full pipeline on 2,000 sellers with `--strict`, so a failed quality check fails the build.
+- `s3-integration`: starts a moto server as a local S3, then runs the whole pipeline with `LAKEHOUSE_DATA_DIR=s3://...`. Spark downloads hadoop-aws and writes every table through S3A. No AWS account is involved.
 
 ## Orchestration with Airflow
 
@@ -303,22 +310,132 @@ flowchart LR
 
 Tested with Airflow 3.1. `airflow dags test seller_identity_lakehouse` ran all 8 tasks successfully, and the results matched a local run exactly (568 flagged, 86.3% precision, 98.0% recall).
 
+## Running on AWS
+
+> **Status: AWS-ready, not deployed.** Everything below is built and tested, but it has not been run against a real AWS account. The S3 code path is tested end to end in CI against moto, a local S3 stand-in, and the Athena SQL is tested with Spark. Real AWS has not been tested for IAM permissions, Athena's own SQL engine, or S3 performance at scale.
+
+### Architecture on AWS
+
+```mermaid
+flowchart LR
+    subgraph Compute
+        SP[Spark<br/>laptop, or EMR Serverless<br/>/ Glue at scale]
+        AF[Airflow<br/>locally or MWAA]
+    end
+    subgraph S3[S3 bucket, private and encrypted]
+        L[landing/ labels/]
+        B[bronze/]
+        S[silver/]
+        G[gold/]
+        QR[quality_reports/runs/]
+    end
+    AF --> SP
+    SP --> L & B & S & G & QR
+    GC[(Glue Data Catalog<br/>seller_identity)] -.table definitions.-> S & G & QR
+    AT[Athena<br/>workgroup with scan limit] --> GC
+```
+
+| Piece | What it does here | At larger scale |
+|---|---|---|
+| **S3** | Stores every layer as Parquet, plus the landing CSV, labels and quality reports | Same, with partitioning by signup date |
+| **Glue Data Catalog** | Holds the table definitions Athena reads | Same |
+| **Athena** | SQL over gold and silver for analysts and reviewers, with no cluster to run | Same, with partition pruning to cut scan costs |
+| **Spark** | Runs on a laptop and reads and writes S3 through the S3A connector | EMR Serverless or AWS Glue jobs |
+| **Airflow** | The same DAG from Step 7 | Amazon MWAA |
+
+### What makes it AWS-ready
+
+- **One switch.** Set `LAKEHOUSE_DATA_DIR=s3://your-bucket/lakehouse` and the same code writes every table to S3. Local runs are unchanged.
+- **Spark on S3** (`src/spark_session.py`). When the data root is on S3, Spark loads `hadoop-aws` 3.3.4 (matching PySpark 3.5.3's Hadoop), which brings AWS SDK 1.12.262. Both `s3://` and `s3a://` paths work.
+- **Plain files on S3** (`src/storage.py`). The landing CSV, labels and quality reports go through small helpers that use boto3 on S3 and normal files locally.
+- **No keys in code.** Credentials come from the standard AWS chain: environment variables, the `~/.aws` profile, or an IAM role on EC2, EMR or MWAA. A test checks that no secret ever lands in Spark's settings.
+- **Athena tables generated from the data** (`src/athena.py`). Each `CREATE EXTERNAL TABLE` in `sql/athena/ddl/` is built from the schema Spark actually wrote, so column types can't drift. Regenerate after a schema change with `python -m src.athena`.
+- **Example queries** in `sql/athena/queries/`: the high-risk reviewer queue, a ring summary, the quality trend over runs, duplicate identities, and flag rates by country. They use SQL that both Athena and Spark accept, so the tests run every one of them.
+
+### Setup and teardown
+
+`scripts/aws_setup.sh` creates everything, and `scripts/aws_teardown.sh` deletes it all. Both scripts:
+
+- use the AWS CLI's existing sign-in and never handle keys
+- support `DRY_RUN=1`, which prints every command without touching AWS
+- skip anything that already exists, so running them twice is safe
+
+```bash
+# 1. Preview, no AWS account needed
+DRY_RUN=1 LAKEHOUSE_BUCKET=example-bucket ./scripts/aws_setup.sh
+
+# 2. Create the bucket, catalog, workgroup and tables
+export LAKEHOUSE_BUCKET=your-globally-unique-name
+export AWS_REGION=us-east-1
+./scripts/aws_setup.sh
+
+# 3. Run the pipeline into S3
+LAKEHOUSE_DATA_DIR=s3://$LAKEHOUSE_BUCKET/lakehouse python run_pipeline.py
+
+# 4. Query in the Athena console: workgroup seller-identity, database seller_identity
+
+# 5. Delete everything when finished
+./scripts/aws_teardown.sh
+```
+
+What setup creates:
+
+| Resource | Safety settings |
+|---|---|
+| S3 bucket | All public access blocked, default encryption (SSE-S3), Athena results expire after 7 days, landing files after 30, failed uploads after 1 |
+| Glue database `seller_identity` | 7 tables from `sql/athena/ddl/` |
+| Athena workgroup `seller-identity` | Results stored encrypted in the bucket, at most **1 GB scanned per query** (`ATHENA_BYTES_LIMIT`), settings enforced on every query |
+
+### Permissions
+
+`infra/iam/` has two least-privilege policies. Replace `${BUCKET}`, `${REGION}` and `${ACCOUNT_ID}` before use.
+
+- `setup_policy.json`: for whoever runs setup and teardown. It can create and delete only this project's bucket, database and workgroup.
+- `pipeline_policy.json`: for the pipeline. It can read and write data under `lakehouse/` and query in one workgroup, but it can't delete the bucket, the catalog or the workgroup.
+
+Tests check that neither policy uses wildcard actions or contains a real account ID.
+
+### Cost and safety notes
+
+- At this data size (a few MB of Parquet), S3 storage and Athena queries cost cents. Athena bills by data scanned, and the workgroup's 1 GB limit caps any one query.
+- Set an **AWS Budgets alert** (for example $5 a month) before running setup.
+- Skip EMR clusters for a project this size. Spark on a laptop writing to S3 shows the same skills for free, while a cluster bills by the hour.
+- Keep keys out of the repo. Use `aws configure` or SSO on your machine, and IAM roles on AWS services.
+- Run `./scripts/aws_teardown.sh` when you're finished.
+
+### Production notes
+
+These things would change for a real deployment:
+
+- **Faster, safer S3 writes.** Use the S3A magic committer, which needs Spark's `spark-hadoop-cloud` module, or a table format like Apache Iceberg or Delta Lake. They avoid the slow, non-atomic renames that plain Parquet commits do on S3.
+- **Partitioning.** Partition the big tables by `signup_date`, so Athena scans only the days a query asks about.
+- **Real upstream data.** Replace the generator with an S3 sensor in Airflow that waits for the upstream file.
+
 ## Project Structure
 
 ```
 seller-identity-lakehouse/
 ├── run_pipeline.py        # runs every stage in order
-├── requirements.txt       # pipeline: PySpark and Faker
-├── requirements-dev.txt   # adds pytest
+├── requirements.txt       # pipeline: PySpark, Faker and boto3
+├── requirements-dev.txt   # adds pytest and moto (fake S3)
 ├── requirements-airflow.txt  # adds Airflow
 ├── pytest.ini
-├── .github/workflows/tests.yml  # CI: tests plus a small pipeline run
+├── .github/workflows/tests.yml  # CI: tests, a small pipeline run, and a full run on fake S3
 ├── dags/
 │   └── seller_identity_lakehouse_dag.py  # daily Airflow DAG
-├── tests/                 # 77 unit tests, see Testing
+├── tests/                 # 126 tests, see Testing
+├── sql/athena/
+│   ├── ddl/               # generated CREATE EXTERNAL TABLE statements
+│   └── queries/           # example Athena queries
+├── scripts/
+│   ├── aws_setup.sh       # bucket, Glue database, Athena workgroup and tables
+│   └── aws_teardown.sh    # deletes everything setup created
+├── infra/iam/             # least-privilege IAM policies for setup and the pipeline
 └── src/
     ├── config.py          # paths and risk scoring rules
-    ├── spark_session.py   # local Spark setup
+    ├── spark_session.py   # Spark setup, with S3A when the data is on S3
+    ├── storage.py         # file helpers for local folders and S3
+    ├── athena.py          # Athena DDL generated from the Parquet schemas
     ├── tasks.py           # one function per stage, used by the CLI and the DAG
     ├── generate_data.py   # fake seller data with planted fraud
     ├── bronze.py          # raw ingestion
@@ -375,7 +492,7 @@ python run_pipeline.py --strict               # stop before gold if a quality ch
 python run_pipeline.py --skip-generate        # reuse existing raw data
 ```
 
-Output tables are written as Parquet under `data/bronze`, `data/silver` (including `seller_entities`) and `data/gold` (including `fraud_rings` and `fraud_ring_members`). Quality reports go to `data/quality_reports`. Set `LAKEHOUSE_DATA_DIR` to write everything somewhere else. Fraud labels are written to `data/labels/fraud_labels.csv`.
+Output tables are written as Parquet under `data/bronze`, `data/silver` (including `seller_entities`) and `data/gold` (including `fraud_rings` and `fraud_ring_members`). Quality reports go to `data/quality_reports`. Set `LAKEHOUSE_DATA_DIR` to write everything somewhere else, including an S3 URI such as `s3://my-bucket/lakehouse`. Fraud labels are written to `data/labels/fraud_labels.csv`.
 
 ## Sample Output
 
@@ -440,6 +557,10 @@ With the default 10,000 sellers, the generator writes 10,300 rows (300 duplicate
 - **Small hand built test data.** Each unit test creates a few rows that isolate one rule. A test like "a household of two is not one person" fails for exactly one reason, which makes failures easy to read.
 - **Fail closed on quality.** The quality gate stops the DAG instead of logging a warning. Fraud scores built from half broken data would look trustworthy and be wrong.
 - **Range windows for velocity.** Counting signups within 24 hours of each seller uses a Spark window over signup time, so bursts are caught even when they cross midnight.
+- **Same code, local or S3.** One environment variable moves the whole lakehouse to S3. There is no separate cloud version of the pipeline to keep in sync.
+- **Generate the catalog from the data.** Athena tables are built from the Parquet schemas Spark wrote, and a test checks they match, so a new column can't silently break a query.
+- **Test the cloud path without the cloud.** moto stands in for S3 in CI, and Spark stands in for Athena's SQL. That catches most mistakes for free, and the README is clear about what still needs a real account.
+- **Guardrails before the first query.** Public access is blocked, data is encrypted, scans are limited per query and old files expire, all set up by the script rather than remembered by hand.
 - **Each layer reads from the layer below on disk.** Any stage can be rerun on its own without rerunning the whole pipeline.
 
 ## Roadmap
@@ -451,6 +572,6 @@ With the default 10,000 sellers, the generator writes 10,300 rows (300 duplicate
 - [x] **Step 5:** Entity resolution to link records from the same real person
 - [x] **Step 6:** Fraud ring detection through shared attributes
 - [x] **Step 7:** Unit tests and an Airflow DAG
-- [ ] **Step 8:** Run on AWS (S3 and Athena)
+- [x] **Step 8:** AWS-ready: S3 storage, Glue Catalog and Athena tables, setup and teardown scripts, IAM policies (tested in CI against a local S3 stand-in, not deployed to a real account)
 
 All data is synthetic and generated with Faker. No real people or businesses are included.

@@ -22,6 +22,7 @@ from src.gold import build_gold
 from src.quality import build_quality_report
 from src.silver import build_silver
 from src.spark_session import get_spark
+from src.storage import join, read_text
 
 
 class DataQualityError(Exception):
@@ -45,7 +46,7 @@ def silver_task() -> dict:
 
 
 def quality_gate_task() -> None:
-    report = json.loads((QUALITY_DIR / "latest.json").read_text())
+    report = json.loads(read_text(join(QUALITY_DIR, "latest.json")))
     failed = [c["check"] for c in report["table_checks"] if not c["passed"]]
     if failed:
         raise DataQualityError(f"quality checks failed: {', '.join(failed)}")

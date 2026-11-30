@@ -10,13 +10,14 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 from src.config import BRONZE_SELLERS, LANDING_DIR
+from src.storage import join
 
 
 def build_bronze(spark: SparkSession) -> DataFrame:
     raw = (
         spark.read.option("header", True)
         .option("inferSchema", False)  # keep everything as raw strings
-        .csv(str(LANDING_DIR / "*.csv"))
+        .csv(join(LANDING_DIR, "*.csv"))
     )
 
     bronze = raw.withColumn("_ingested_at", F.current_timestamp()).withColumn(

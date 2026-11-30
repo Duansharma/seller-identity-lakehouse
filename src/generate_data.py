@@ -31,6 +31,7 @@ The labels are only used later to measure how well it does.
 
 import argparse
 import csv
+import io
 import random
 from datetime import datetime, timedelta
 
@@ -38,6 +39,7 @@ from faker import Faker
 
 from src.config import LABELS_DIR, LANDING_DIR, VALID_COUNTRIES
 from src.names import NICKNAMES
+from src.storage import join, write_text
 
 COUNTRIES = VALID_COUNTRIES
 COUNTRY_WEIGHTS = [40, 12, 10, 15, 8, 8, 7]
@@ -295,11 +297,12 @@ def corrupt(row: dict, rng: random.Random) -> str:
 # ------------------------------------------------------------------- main
 
 def write_csv(path, columns, rows) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=columns)
-        writer.writeheader()
-        writer.writerows(rows)
+    """Writes rows as CSV to a local path or an S3 URI."""
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=columns)
+    writer.writeheader()
+    writer.writerows(rows)
+    write_text(path, buffer.getvalue())
 
 
 def generate(num_sellers: int, days: int, duplicate_rate: float, fraud_rate: float,
@@ -377,8 +380,8 @@ def generate(num_sellers: int, days: int, duplicate_rate: float, fraud_rate: flo
     feed = rows + [dict(r) for r in duplicates]
     rng.shuffle(feed)
 
-    feed_path = LANDING_DIR / "seller_signups.csv"
-    labels_path = LABELS_DIR / "fraud_labels.csv"
+    feed_path = join(LANDING_DIR, "seller_signups.csv")
+    labels_path = join(LABELS_DIR, "fraud_labels.csv")
     write_csv(feed_path, COLUMNS, feed)
     write_csv(labels_path, LABEL_COLUMNS, labels)
 
