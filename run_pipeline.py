@@ -11,15 +11,19 @@ import argparse
 import sys
 import time
 
-from src.bronze import build_bronze
-from src.entity_resolution import build_entities
-from src.evaluate import evaluate
-from src.fraud_rings import build_rings
-from src.generate_data import generate
-from src.quality import build_quality_report
-from src.gold import build_gold
-from src.silver import build_silver
+from src.config import GOLD_RISK_FEATURES
 from src.spark_session import get_spark
+from src.tasks import (
+    DataQualityError,
+    bronze_task,
+    entities_task,
+    evaluate_task,
+    generate_task,
+    gold_task,
+    quality_gate_task,
+    rings_task,
+    silver_task,
+)
 
 
 def main() -> None:
@@ -36,35 +40,35 @@ def main() -> None:
     start = time.time()
 
     if not args.skip_generate:
-        generate(num_sellers=args.num_sellers, days=30, duplicate_rate=0.03,
-                 fraud_rate=args.fraud_rate, seed=args.seed, bad_row_rate=args.bad_row_rate)
+        generate_task(num_sellers=args.num_sellers, fraud_rate=args.fraud_rate,
+                      bad_row_rate=args.bad_row_rate, seed=args.seed)
+    bronze_task()
+    silver_task()
 
-    spark = get_spark()
-    build_bronze(spark)
-    silver = build_silver(spark)
+    try:
+        quality_gate_task()
+    except DataQualityError as err:
+        if args.strict:
+            print(f"[quality] strict mode: stopping before gold because {err}")
+            sys.exit(1)
+        print(f"[quality] continuing despite: {err}")
 
-    report = build_quality_report(silver["silver"], silver["quarantine"], silver["stats"])
-    if report["status"] == "FAILED" and args.strict:
-        print("[quality] strict mode: stopping before gold because a quality check failed")
-        spark.stop()
-        sys.exit(1)
+    entities_task()
+    rings_task()
+    gold_task()
 
-    build_entities(spark)
-    build_rings(spark)
-    gold = build_gold(spark)
-
+    risk = get_spark().read.parquet(str(GOLD_RISK_FEATURES))
     print("\nSample of gold.seller_risk_features (highest risk first):")
     (
-        gold["seller_risk_features"]
-        .select("seller_id", "accounts_per_entity", "entities_sharing_bank",
-                "addresses_sharing_device", "people_at_address", "risk_score", "risk_tier", "risk_reasons")
+        risk.select("seller_id", "accounts_per_entity", "entities_sharing_bank",
+                    "ring_people", "people_at_address", "risk_score", "risk_tier", "risk_reasons")
         .orderBy("risk_score", ascending=False)
         .show(5, truncate=False)
     )
 
-    evaluate(spark)
+    evaluate_task()
     print(f"Pipeline finished in {time.time() - start:.1f}s")
-    spark.stop()
+    get_spark().stop()
 
 
 if __name__ == "__main__":

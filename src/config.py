@@ -1,9 +1,11 @@
 """Paths and settings shared by every pipeline stage."""
 
+import os
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = PROJECT_ROOT / "data"
+# Override with LAKEHOUSE_DATA_DIR, for example on an Airflow worker.
+DATA_DIR = Path(os.environ.get("LAKEHOUSE_DATA_DIR", PROJECT_ROOT / "data"))
 
 # Where the generator drops files, like an upstream system would.
 LANDING_DIR = DATA_DIR / "landing"

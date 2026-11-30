@@ -1,5 +1,7 @@
 # Seller Identity Lakehouse
 
+[![tests](https://github.com/Duansharma/seller-identity-lakehouse/actions/workflows/tests.yml/badge.svg)](https://github.com/Duansharma/seller-identity-lakehouse/actions/workflows/tests.yml)
+
 A PySpark data pipeline for marketplace seller onboarding data, built with the **medallion architecture** (bronze, silver, gold). The long term goal is to turn raw seller signups into clean, trusted datasets that a fraud detection team can use to spot fake or duplicate seller accounts.
 
 This project is being built in stages. Each step adds one feature on top of a working pipeline.
@@ -249,7 +251,7 @@ Fraud rings raised recall from 88.6% to 98.0% and cut false alarms in half again
 | Fraud pattern | Baseline | Step 5 | Current | Why |
 |---|---|---|---|---|
 | Device farm | 72.0% | 72.0% | **100%** | IP burst links catch the accounts that spoofed a new device |
-| Near duplicate identity | 100% | 98.8% | 98.8% | One 2 account group's typo produced the same spelling, so it looks like a multi store owner |
+| Near duplicate identity | 100% | 98.8% | 98.8% | In one group the original "Daniel Blair" account was quarantined as a broken record, leaving two identical "Dan Blair" copies that look like one honest owner |
 | Shared bank account | 95.3% | 95.3% | 95.3% | Rings of only 2 people fall under the 3 person limit |
 
 | Risk tier (current) | Sellers | Actual fraud | Fraud share |
@@ -267,15 +269,57 @@ Fraud rings raised recall from 88.6% to 98.0% and cut false alarms in half again
 
 The 103 library computer false alarms from Step 5 are gone, because their signups are weeks apart and never form a ring. Gold has 9,850 sellers because 150 broken records are quarantined. 6 of those were fraud, so they are left out of recall.
 
+## Testing
+
+`tests/` has **77 tests** that run in about 45 seconds on a laptop with a small local Spark session. Each test builds a few rows by hand, so it checks one rule at a time instead of depending on the generated data.
+
+| File | What it covers |
+|---|---|
+| `test_generate_data.py` | Same seed gives the same data, row counts, fraud rate, labels kept out of the feed, no seller ID leak, every `corrupt()` really breaks the field it reports |
+| `test_silver.py` | Every phone format normalizes to 10 digits, cleaning rules, duplicates that differ only in formatting are removed, each bad row is quarantined with the right reason |
+| `test_quality.py` | Each table level check fails when it should, and the quality gate raises `DataQualityError` on a failed report |
+| `test_entity_resolution.py` | Typos, swapped letters, middle initials and nicknames match. Households, same first name only and short look alike last names do not. Blocking, clustering and connected components |
+| `test_gold_and_rings.py` | Household vs same person counts, multi store owners, 24 hour velocity windows, score capping and tiers, device farms link while library computers don't, IP bursts link spoofed devices, slow campus traffic does not |
+| `test_dag.py` | The DAG loads with no import errors and runs the 8 stages in order. Skipped when Airflow is not installed |
+
+**A bug the tests found.** `test_name_variant_always_changes_the_name` failed for "Ann Hill". The typo generator sometimes swapped two identical letters (`ll`), so the "typo" name was spelled exactly like the original. It now always swaps two different letters.
+
+**Continuous integration.** `.github/workflows/tests.yml` runs on every push and pull request. It installs Java and Python, runs the tests, then runs the full pipeline on 2,000 sellers with `--strict`, so a failed quality check fails the build.
+
+## Orchestration with Airflow
+
+`dags/seller_identity_lakehouse_dag.py` runs the pipeline daily, one Airflow task per stage:
+
+```mermaid
+flowchart LR
+    G[generate] --> B[bronze] --> S[silver] --> Q{quality_gate} --> E[entities] --> R[rings] --> GO[gold] --> EV[evaluate]
+```
+
+- **One task per stage.** Every stage reads its inputs from disk and writes its outputs to disk, so a failed task can be retried alone without rerunning the whole pipeline.
+- **Quality gate.** `quality_gate` reads the report silver wrote and fails the run if any table level check failed. Entity resolution, rings and gold never run on bad data. It has `retries=0`, since bad data won't fix itself on a retry.
+- **Shared code.** The DAG and `run_pipeline.py` both call the same functions in `src/tasks.py`, so there is one version of the pipeline logic.
+- **Fast DAG parsing.** PySpark is imported inside each task, not at the top of the DAG file. Airflow parses DAG files often, and a heavy import there slows down the scheduler.
+- **Airflow 2 and 3.** The operator import works on both versions.
+
+Tested with Airflow 3.1. `airflow dags test seller_identity_lakehouse` ran all 8 tasks successfully, and the results matched a local run exactly (568 flagged, 86.3% precision, 98.0% recall).
+
 ## Project Structure
 
 ```
 seller-identity-lakehouse/
 ├── run_pipeline.py        # runs every stage in order
-├── requirements.txt
+├── requirements.txt       # pipeline: PySpark and Faker
+├── requirements-dev.txt   # adds pytest
+├── requirements-airflow.txt  # adds Airflow
+├── pytest.ini
+├── .github/workflows/tests.yml  # CI: tests plus a small pipeline run
+├── dags/
+│   └── seller_identity_lakehouse_dag.py  # daily Airflow DAG
+├── tests/                 # 77 unit tests, see Testing
 └── src/
     ├── config.py          # paths and risk scoring rules
     ├── spark_session.py   # local Spark setup
+    ├── tasks.py           # one function per stage, used by the CLI and the DAG
     ├── generate_data.py   # fake seller data with planted fraud
     ├── bronze.py          # raw ingestion
     ├── silver.py          # cleaning, deduplication and row level checks
@@ -302,7 +346,26 @@ pip install -r requirements.txt
 python run_pipeline.py
 ```
 
-Options:
+Run the tests:
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+Run with Airflow:
+
+```bash
+pip install -r requirements-airflow.txt
+export AIRFLOW_HOME=~/airflow
+export PYTHONPATH=$(pwd)
+export LAKEHOUSE_DATA_DIR=$(pwd)/data
+export AIRFLOW__CORE__DAGS_FOLDER=$(pwd)/dags
+airflow db migrate
+airflow dags test seller_identity_lakehouse     # one full run, no scheduler needed
+```
+
+Pipeline options:
 
 ```bash
 python run_pipeline.py --num-sellers 50000   # generate more data
@@ -312,7 +375,7 @@ python run_pipeline.py --strict               # stop before gold if a quality ch
 python run_pipeline.py --skip-generate        # reuse existing raw data
 ```
 
-Output tables are written as Parquet under `data/bronze`, `data/silver` (including `seller_entities`) and `data/gold` (including `fraud_rings` and `fraud_ring_members`). Quality reports go to `data/quality_reports`. Fraud labels are written to `data/labels/fraud_labels.csv`.
+Output tables are written as Parquet under `data/bronze`, `data/silver` (including `seller_entities`) and `data/gold` (including `fraud_rings` and `fraud_ring_members`). Quality reports go to `data/quality_reports`. Set `LAKEHOUSE_DATA_DIR` to write everything somewhere else. Fraud labels are written to `data/labels/fraud_labels.csv`.
 
 ## Sample Output
 
@@ -374,6 +437,8 @@ With the default 10,000 sellers, the generator writes 10,300 rows (300 duplicate
 - **Rings of people, not accounts.** The ring graph uses entities from Step 5 as nodes, so one person with several accounts is never mistaken for a group working together.
 - **Time windows on device and IP links.** Sharing alone is weak evidence. Sharing within a few hours is strong. This one condition removed every library computer false alarm.
 - **Checkpoint iterative graph jobs.** Label propagation runs a join per pass, and Spark's query plan grows with each one. `localCheckpoint()` cuts the plan every pass so the job doesn't run out of driver memory.
+- **Small hand built test data.** Each unit test creates a few rows that isolate one rule. A test like "a household of two is not one person" fails for exactly one reason, which makes failures easy to read.
+- **Fail closed on quality.** The quality gate stops the DAG instead of logging a warning. Fraud scores built from half broken data would look trustworthy and be wrong.
 - **Range windows for velocity.** Counting signups within 24 hours of each seller uses a Spark window over signup time, so bursts are caught even when they cross midnight.
 - **Each layer reads from the layer below on disk.** Any stage can be rerun on its own without rerunning the whole pipeline.
 
@@ -385,7 +450,7 @@ With the default 10,000 sellers, the generator writes 10,300 rows (300 duplicate
 - [x] **Step 4:** Data quality checks with a quarantine table and run report
 - [x] **Step 5:** Entity resolution to link records from the same real person
 - [x] **Step 6:** Fraud ring detection through shared attributes
-- [ ] **Step 7:** Unit tests and an Airflow DAG
+- [x] **Step 7:** Unit tests and an Airflow DAG
 - [ ] **Step 8:** Run on AWS (S3 and Athena)
 
 All data is synthetic and generated with Faker. No real people or businesses are included.

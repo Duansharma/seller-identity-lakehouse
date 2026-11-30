@@ -104,8 +104,14 @@ def name_variant(first: str, last: str, rng: random.Random) -> tuple[str, str]:
     if len(last) <= 3:
         return f"{first} {rng.choice('ABCDEFGHJKLMNPRSTW')}.", last
     i = rng.randint(1, len(last) - 2)
-    while last[i] == last[i + 1] and i < len(last) - 2:
-        i += 1
+    # Swapping two identical letters ("ll" in Hill) changes nothing, so use
+    # the nearest pair of different letters instead, after i then before it.
+    swappable = [j for j in range(1, len(last) - 1) if last[j] != last[j + 1]]
+    if not swappable:
+        return f"{first} {rng.choice('ABCDEFGHJKLMNPRSTW')}.", last
+    if i not in swappable:
+        later = [j for j in swappable if j > i]
+        i = later[0] if later else swappable[-1]
     return first, last[:i] + last[i + 1] + last[i] + last[i + 2:]
 
 
